@@ -102,6 +102,7 @@ type AppConfig struct {
 	// Older handlers silently ignore unknown fields, so clients with values must
 	// fail closed when this declaration is absent.
 	IssueCreatePropertiesSupported bool `json:"issue_create_properties_supported"`
+	IssueBlockersSupported         bool `json:"issue_blockers_supported"`
 	PropertyAppendOptionsSupported bool `json:"property_append_options_supported"`
 	// Property writes support compare-and-set and transactional actor activities.
 	PropertyRevisionSupported bool `json:"property_revision_supported"`
@@ -139,6 +140,7 @@ func (h *Handler) GetConfig(w http.ResponseWriter, r *http.Request) {
 		AgentConversationStartersSupported: true,
 		WebhookPayloadConditionsSupported:  true,
 		IssueCreatePropertiesSupported:     true,
+		IssueBlockersSupported:             true,
 		PropertyAppendOptionsSupported:     true,
 		PropertyRevisionSupported:          true,
 		CommentDeleteKeepRepliesSupported:  true,

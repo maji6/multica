@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -42,7 +43,6 @@ const (
 // untouched and reported on every replay pass; downgrading must never delete a
 // payload merely because the older binary cannot decode it.
 type persistedTerminalTaskReport struct {
-	ExecutionExitProof      string    `json:"execution_exit_proof,omitempty"`
 	Version                 int       `json:"version"`
 	CreatedAt               time.Time `json:"created_at"`
 	Kind                    string    `json:"kind"`
@@ -54,8 +54,10 @@ type persistedTerminalTaskReport struct {
 	WorkDir                 string    `json:"work_dir,omitempty"`
 	DurableWorkDir          string    `json:"durable_work_dir,omitempty"`
 	FailureReason           string    `json:"failure_reason,omitempty"`
+	NoToolCallsStarted      bool      `json:"no_tool_calls_started,omitempty"`
 	SessionRolloutMissing   bool      `json:"session_rollout_missing,omitempty"`
 	RetiredSessionID        string    `json:"retired_session_id,omitempty"`
+	ExecutionExitProof      string    `json:"execution_exit_proof,omitempty"`
 	ProcessCleanupConfirmed *bool     `json:"process_cleanup_confirmed,omitempty"`
 
 	PermanentRejectionCount   int        `json:"permanent_rejection_count,omitempty"`
@@ -90,6 +92,7 @@ type terminalReportStore struct {
 	namespace string
 	dir       string
 	mu        sync.Mutex
+	lastStats atomic.Pointer[terminalReportStoreStats]
 }
 
 func newTerminalReportStore(cfg Config) *terminalReportStore {
@@ -136,7 +139,6 @@ func persistedTerminalReport(report terminalTaskReport, createdAt time.Time) (pe
 		return persistedTerminalTaskReport{}, err
 	}
 	return persistedTerminalTaskReport{
-		ExecutionExitProof:      report.executionExitProof,
 		Version:                 terminalReportRecordVersion,
 		CreatedAt:               createdAt.UTC(),
 		Kind:                    kind,
@@ -148,8 +150,10 @@ func persistedTerminalReport(report terminalTaskReport, createdAt time.Time) (pe
 		WorkDir:                 report.workDir,
 		DurableWorkDir:          report.durableWorkDir,
 		FailureReason:           report.failureReason,
+		NoToolCallsStarted:      report.noToolCallsStarted,
 		SessionRolloutMissing:   report.sessionRolloutMissing,
 		RetiredSessionID:        report.retiredSessionID,
+		ExecutionExitProof:      report.executionExitProof,
 		ProcessCleanupConfirmed: report.processCleanupConfirmed,
 	}, nil
 }
@@ -173,7 +177,6 @@ func (record persistedTerminalTaskReport) terminalReport() (terminalTaskReport, 
 		return terminalTaskReport{}, fmt.Errorf("unsupported terminal report kind %q", record.Kind)
 	}
 	return terminalTaskReport{
-		executionExitProof:      record.ExecutionExitProof,
 		kind:                    kind,
 		taskID:                  record.TaskID,
 		output:                  record.Output,
@@ -183,8 +186,10 @@ func (record persistedTerminalTaskReport) terminalReport() (terminalTaskReport, 
 		workDir:                 record.WorkDir,
 		durableWorkDir:          record.DurableWorkDir,
 		failureReason:           record.FailureReason,
+		noToolCallsStarted:      record.NoToolCallsStarted,
 		sessionRolloutMissing:   record.SessionRolloutMissing,
 		retiredSessionID:        record.RetiredSessionID,
+		executionExitProof:      record.ExecutionExitProof,
 		processCleanupConfirmed: record.ProcessCleanupConfirmed,
 	}, nil
 }
@@ -576,7 +581,14 @@ func (s *terminalReportStore) stats() (terminalReportStoreStats, error) {
 	if s == nil {
 		return terminalReportStoreStats{}, nil
 	}
-	s.mu.Lock()
+	// A queue write can hold the lock while it flushes to disk. Health probes
+	// can use the last successful sample while that work is in progress.
+	if !s.mu.TryLock() {
+		if previous := s.lastStats.Load(); previous != nil {
+			return *previous, nil
+		}
+		return terminalReportStoreStats{}, nil
+	}
 	defer s.mu.Unlock()
 	var stats terminalReportStoreStats
 	var errs []error
@@ -590,7 +602,11 @@ func (s *terminalReportStore) stats() (terminalReportStoreStats, error) {
 	} else {
 		stats.FailedCount, stats.FailedBytes = count, bytes
 	}
-	return stats, errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		return stats, err
+	}
+	s.lastStats.Store(&stats)
+	return stats, nil
 }
 
 // otherNamespaceStats surfaces records owned by a different server/profile/
