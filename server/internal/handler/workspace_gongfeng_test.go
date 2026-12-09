@@ -45,6 +45,23 @@ func TestDeleteWorkspace_GongfengRepositories(t *testing.T) {
 }
 
 func TestDeleteWorkspace_GongfengHookCleanup(t *testing.T) {
+	t.Run("workspace settings", func(t *testing.T) {
+		assertGongfengHookCleanup(t, func(t *testing.T, wsID string) {
+			req := withURLParam(newRequest("DELETE", "/api/workspaces/"+wsID, nil), "id", wsID)
+			testutil.Call(t, testHandler.DeleteWorkspace, req).Want(http.StatusNoContent)
+		})
+	})
+	t.Run("account cleanup", func(t *testing.T) {
+		assertGongfengHookCleanup(t, func(t *testing.T, wsID string) {
+			if err := testHandler.deleteWorkspaceData(context.Background(), parseUUID(wsID), testUserID); err != nil {
+				t.Fatalf("delete workspace: %v", err)
+			}
+		})
+	})
+}
+
+func assertGongfengHookCleanup(t *testing.T, deleteWorkspace func(*testing.T, string)) {
+	t.Helper()
 	withVCSBox(t)
 	wsID := dbfx.Insert(t, "workspace", testutil.Cols{
 		"name": "Gongfeng hook deletion", "slug": "gongfeng-hook-deletion-test",
@@ -91,8 +108,7 @@ func TestDeleteWorkspace_GongfengHookCleanup(t *testing.T) {
 	}
 	dbfx.Cleanup(t, "DELETE FROM gongfeng_repository WHERE connection_id = $1", connID)
 	dbfx.Exec(t, "UPDATE gongfeng_repository SET hook_id = 9 WHERE connection_id = $1", connID)
-	req := withURLParam(newRequest("DELETE", "/api/workspaces/"+wsID, nil), "id", wsID)
-	testutil.Call(t, testHandler.DeleteWorkspace, req).Want(http.StatusNoContent)
+	deleteWorkspace(t, wsID)
 	select {
 	case afterCommit := <-deleted:
 		if !afterCommit {
