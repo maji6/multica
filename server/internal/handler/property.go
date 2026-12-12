@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/multica-ai/multica/server/pkg/dbid"
 	"log/slog"
 	"math"
 	"net/http"
@@ -26,6 +25,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/dbid"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
@@ -798,6 +798,7 @@ func (h *Handler) SetIssueProperty(w http.ResponseWriter, r *http.Request) {
 	// state that a concurrent config edit's usage census will see (TOCTOU,
 	// clean-room review F1).
 	var updated db.Issue
+	var activity db.ActivityLog
 	var httpStatus int
 	var httpMsg string
 	fail := func(status int, msg string) error {
@@ -848,7 +849,8 @@ func (h *Handler) SetIssueProperty(w http.ResponseWriter, r *http.Request) {
 			}
 			return err
 		}
-		return h.recordPropertyActivity(r, q, before, updated, uuidToString(def.ID), userID)
+		activity, err = h.recordPropertyActivity(r, q, before, updated, def, value, userID)
+		return err
 	})
 	if err != nil {
 		if req.ExpectedRevision != nil && errors.Is(err, pgx.ErrNoRows) {
@@ -877,6 +879,9 @@ func (h *Handler) SetIssueProperty(w http.ResponseWriter, r *http.Request) {
 		"properties":     properties,
 		"issue_revision": updated.Revision,
 	})
+	if activity.ID.Valid {
+		h.publishIssueActivity(activity)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"properties": properties, "issue_revision": updated.Revision})
 }
 
@@ -919,7 +924,8 @@ func (h *Handler) DeleteIssueProperty(w http.ResponseWriter, r *http.Request) {
 	// Deleting a value is allowed even for archived definitions — cleanup
 	// must never be blocked. Unknown property ids only need to belong to the
 	// workspace; `properties - key` is a no-op when the key is absent.
-	if _, err := h.Queries.GetIssueProperty(r.Context(), db.GetIssuePropertyParams{ID: propertyID, WorkspaceID: issue.WorkspaceID}); err != nil {
+	def, err := h.Queries.GetIssueProperty(r.Context(), db.GetIssuePropertyParams{ID: propertyID, WorkspaceID: issue.WorkspaceID})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "property not found")
 			return
@@ -930,7 +936,8 @@ func (h *Handler) DeleteIssueProperty(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var updated db.Issue
-	err := h.withPropertyLock(r, []string{"prop:" + uuidToString(propertyID)}, func(q *db.Queries) error {
+	var activity db.ActivityLog
+	err = h.withPropertyLock(r, []string{"prop:" + uuidToString(propertyID)}, func(q *db.Queries) error {
 		before, err := q.GetIssue(r.Context(), issue.ID)
 		if err != nil {
 			return err
@@ -944,7 +951,8 @@ func (h *Handler) DeleteIssueProperty(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		return h.recordPropertyActivity(r, q, before, updated, uuidToString(propertyID), userID)
+		activity, err = h.recordPropertyActivity(r, q, before, updated, def, nil, userID)
+		return err
 	})
 	if err != nil {
 		if req.ExpectedRevision != nil && errors.Is(err, pgx.ErrNoRows) {
@@ -969,6 +977,9 @@ func (h *Handler) DeleteIssueProperty(w http.ResponseWriter, r *http.Request) {
 		"properties":     properties,
 		"issue_revision": updated.Revision,
 	})
+	if activity.ID.Valid {
+		h.publishIssueActivity(activity)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"properties": properties, "issue_revision": updated.Revision})
 }
 
@@ -983,22 +994,31 @@ func propertyExpectedRevision(value *int64) pgtype.Int8 {
 
 // Persist evidence in the same transaction as the value. Reconnects and retries
 // can recover the actual editor without substituting the selected member.
-func (h *Handler) recordPropertyActivity(r *http.Request, q *db.Queries, before, after db.Issue, propertyID, userID string) error {
+func (h *Handler) recordPropertyActivity(r *http.Request, q *db.Queries, before, after db.Issue, def db.IssueProperty, value []byte, userID string) (db.ActivityLog, error) {
+	propertyID := uuidToString(def.ID)
 	from, to := parseIssueProperties(before.Properties)[propertyID], parseIssueProperties(after.Properties)[propertyID]
 	if reflect.DeepEqual(from, to) {
-		return nil
+		return db.ActivityLog{}, nil
+	}
+	op := "set"
+	if value == nil {
+		op = "cleared"
 	}
 	actorType, actorID := h.resolveActor(r, userID, uuidToString(after.WorkspaceID))
-	details := map[string]any{"property_id": propertyID, "from": from, "to": to, "issue_revision": after.Revision}
+	details := propertyActivityDetails(def, op, value)
+	details["from"], details["to"], details["issue_revision"] = from, to, after.Revision
 	if task := h.wakeupSourceTaskID(r); task.Valid {
 		details["task_id"] = uuidToString(task)
 	}
 	raw, err := json.Marshal(details)
 	if err != nil {
-		return err
+		return db.ActivityLog{}, err
 	}
-	_, err = q.CreateActivity(r.Context(), db.CreateActivityParams{ID: dbid.NewV7(), WorkspaceID: after.WorkspaceID, IssueID: after.ID, ActorType: pgtype.Text{String: actorType, Valid: true}, ActorID: parseUUID(actorID), Action: "property_changed", Details: raw})
-	return err
+	return q.CreateActivity(r.Context(), db.CreateActivityParams{
+		ID: dbid.NewV7(), WorkspaceID: after.WorkspaceID, IssueID: after.ID,
+		ActorType: strToText(actorType), ActorID: parseUUID(actorID),
+		Action: "property_changed", Details: raw,
+	})
 }
 
 // withPropertyLock runs fn inside a transaction holding the advisory lock

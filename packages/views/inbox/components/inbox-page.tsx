@@ -114,6 +114,7 @@ import {
 } from "./inbox-display";
 import { AutopilotQuotaNotice } from "./autopilot-quota-notice";
 import { AppCallQuotaNotice } from "./app-call-quota-notice";
+import { QuickCreateFailedNotice, QuickCreateResubmitButton } from "./quick-create-failed-notice";
 import { InboxEmptyState } from "./inbox-empty-state";
 import { InboxKeptActions, useKeptInboxRowText } from "./inbox-kept-actions";
 import { InboxSettledMoreMenu } from "./inbox-more-menu";
@@ -799,7 +800,8 @@ export function InboxPage() {
       writeViewState(issueHighlightMementoKey(target.issueId), undefined);
       useInboxSelectionStore.getState().requestLanding(target.issueId);
     }
-    recordTransition(wsId, target.key, direction);
+    // J/K rapid keyboard stepping stays instant (motion.md); reserve directional
+    // enter transitions for auto-advance after archive/snooze and undo.
     setSelectedKey(target.key);
   };
 
@@ -1175,12 +1177,21 @@ export function InboxPage() {
     </ErrorBoundary>
   ) : detailItem ? (
     <>
+    {!isCompact && (
+      <PageHeader>
+        <h1 className="min-w-0 truncate text-body font-semibold">
+          {typeLabels[detailItem.type]}
+        </h1>
+      </PageHeader>
+    )}
     {keptNotice}
-    <div key={detailItem.id} className="animate-inbox-enter-fade p-6">
+    <div key={detailItem.id} className="animate-inbox-enter-fade min-h-0 flex-1 overflow-y-auto p-6">
       <h2 className="text-title font-semibold">
         {isQuotaNotice(detailItem.type)
           ? typeLabels[detailItem.type]
-          : getInboxDisplayTitle(detailItem)}
+          : detailItem.type === "quick_create_failed"
+            ? t(($) => $.detail.quick_create_failed_title)
+            : getInboxDisplayTitle(detailItem)}
       </h2>
       <p className="mt-1 text-body text-muted-foreground">
         {typeLabels[detailItem.type]} · {timeAgo(detailItem.created_at)}
@@ -1192,6 +1203,8 @@ export function InboxPage() {
         />
       ) : detailItem.type === "app_tool_calls_quota_exceeded" ? (
         <AppCallQuotaNotice item={detailItem} />
+      ) : detailItem.type === "quick_create_failed" ? (
+        <QuickCreateFailedNotice item={detailItem} />
       ) : detailItem.type === "project_owner_joined" && detailItem.details?.joined_by ? (
         <div className="mt-4 text-body leading-relaxed text-foreground">
           {t(($) => $.detail.project_owner_joined_body, { name: detailItem.details.joined_by })}
@@ -1269,9 +1282,16 @@ export function InboxPage() {
               {t(($) => $.detail.retry_with_context)}
             </Button>
           )}
+        {/* A failure carrying a source context retries in
+            place above; every other failure is resubmitted through the dialog. */}
+        {detailItem.type === "quick_create_failed" &&
+          !(detailItem.details?.source_context_id && detailItem.details?.task_id) && (
+          <QuickCreateResubmitButton item={detailItem} />
+        )}
         {isQuickCreateOutcome(detailItem.type) && (
           <Button
             size="sm"
+            variant={detailItem.type === "quick_create_failed" ? "outline" : undefined}
             onClick={() => {
               // Seed the legacy advanced form with the original prompt so the
               // user can recover their input in the full editor instead of
@@ -1458,9 +1478,17 @@ export function InboxPage() {
 
   if (viewLoading) {
     return (
-      <div className="min-w-0 flex-1 p-6">
-        <Skeleton className="h-6 w-48" />
-        <Skeleton className="mt-4 h-4 w-32" />
+      <div
+        data-slot="inbox-detail-skeleton"
+        className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col"
+      >
+        <PageHeader>
+          <Skeleton className="h-4 w-24" />
+        </PageHeader>
+        <div className="min-w-0 flex-1 p-6">
+          <Skeleton className="h-6 w-48" />
+          <Skeleton className="mt-4 h-4 w-32" />
+        </div>
       </div>
     );
   }

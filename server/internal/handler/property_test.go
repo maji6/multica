@@ -2492,8 +2492,15 @@ func TestPropertyRevisionAndActorEvidence(t *testing.T) {
 		if err := json.Unmarshal(details, &data); err != nil {
 			t.Fatal(err)
 		}
-		if data["property_id"] != prop.ID {
-			t.Fatalf("wrong property: %s", details)
+		if data["property_id"] != prop.ID || data["property_name"] != "Revision evidence" ||
+			data["property_type"] != "text" || data["issue_revision"] != float64(revision+int64(count)+1) {
+			t.Fatalf("wrong property or revision: %s", details)
+		}
+		if count == 0 && (data["op"] != "set" || data["value"] != "first" || data["from"] != nil || data["to"] != "first") {
+			t.Fatalf("wrong set details: %s", details)
+		}
+		if count == 1 && (data["op"] != "cleared" || data["from"] != "first" || data["to"] != nil) {
+			t.Fatalf("wrong clear details: %s", details)
 		}
 		count++
 	}
