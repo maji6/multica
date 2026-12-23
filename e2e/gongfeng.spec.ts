@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { createServer } from "node:http";
+import { networkInterfaces } from "node:os";
 import { readFile } from "node:fs/promises";
 import { createTestApi } from "./helpers";
 
@@ -16,7 +17,14 @@ test("Gongfeng repository selection, historical MR, CI and merge automation", as
   let webhookSecret = "";
   const project = { id: 55, path_with_namespace: "acme/team/widget", web_url: "https://git.code.tencent.com/acme/team/widget", ssh_url_to_repo: "git@git.code.tencent.com:acme/team/widget.git", default_branch: "main", description: "Widget" };
   const mr = () => ({ id: 901, iid: 7, title, description: `Closes ${identifier}`, state, sha, source_branch: "feature/login", source_project_id: 55, created_at: "2026-10-09T07:00:00+0000", updated_at: updated, merge_status: "can_be_merged", author: { username: "alice" } });
+  // The VCS client rejects loopback. Bind one private interface, and
+  // accept requests only from the local Multica server on this machine.
+  const host = Object.values(networkInterfaces()).flat().find((ip) =>
+    ip?.family === "IPv4" && !ip.internal && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip.address)
+  )?.address;
+  if (!host) throw new Error("Gongfeng E2E requires a private IPv4 interface");
   const provider = createServer(async (req, res) => {
+    if (req.socket.remoteAddress !== host) { res.writeHead(403); res.end(); return; }
     const url = new URL(req.url!, "http://mock");
     const path = decodeURIComponent(url.pathname);
     const send = (body: unknown) => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
@@ -46,7 +54,7 @@ test("Gongfeng repository selection, historical MR, CI and merge automation", as
     }
     else { res.writeHead(404); res.end(); }
   });
-  await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => provider.listen(0, host, resolve));
   const address = provider.address();
   if (!address || typeof address === "string") throw new Error("Mock provider did not bind a port");
   const api = await createTestApi();
@@ -66,7 +74,7 @@ test("Gongfeng repository selection, historical MR, CI and merge automation", as
     await page.getByRole("option", { name: "Tencent Gongfeng" }).click();
     await expect(form.getByLabel("Instance URL")).toHaveValue("https://git.code.tencent.com");
     await page.screenshot({ path: testInfo.outputPath("gongfeng-connect.png"), fullPage: true });
-    await form.getByLabel("Instance URL").fill(`http://127.0.0.1:${address.port}`);
+    await form.getByLabel("Instance URL").fill(`http://${host}:${address.port}`);
     await form.getByLabel("Access token", { exact: true }).fill("test-private-token");
     const connected = page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith(`/api/workspaces/${workspace.id}/vcs/connections`));
     await form.getByRole("button", { name: "Connect", exact: true }).click();
@@ -81,7 +89,7 @@ test("Gongfeng repository selection, historical MR, CI and merge automation", as
     await expect(picker.getByText("Webhook configured", { exact: true })).toBeVisible({ timeout: 20_000 });
     await page.screenshot({ path: testInfo.outputPath("gongfeng-repositories.png"), fullPage: true });
     await picker.getByRole("button", { name: "I've saved it" }).click();
-    await page.getByRole("button", { name: `Actions for http://127.0.0.1:${address.port}` }).click();
+    await page.getByRole("button", { name: `Actions for http://${host}:${address.port}` }).click();
     await page.getByRole("menuitem", { name: "Regenerate webhook" }).click();
     await page.getByRole("alertdialog").getByRole("button", { name: "Regenerate", exact: true }).click();
     const rotated = page.getByRole("dialog", { name: "Webhook secret regenerated", exact: true });
@@ -154,7 +162,7 @@ test("Gongfeng repository selection, historical MR, CI and merge automation", as
     // Losing remote credentials must not prevent stopping local synchronization.
     revoked = true;
     await page.goto(`/${workspace.slug}/settings?tab=code`, { waitUntil: "domcontentloaded" });
-    await page.getByRole("button", { name: `Actions for http://127.0.0.1:${address.port}` }).click();
+    await page.getByRole("button", { name: `Actions for http://${host}:${address.port}` }).click();
     await page.getByRole("menuitem", { name: "Gongfeng repositories" }).click();
     const stopPicker = page.getByRole("dialog", { name: "Gongfeng repositories" });
     await expect(stopPicker.getByRole("alert")).toBeVisible();

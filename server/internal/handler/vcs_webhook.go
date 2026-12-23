@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/integrations/ghsnapshot"
 	"github.com/multica-ai/multica/server/internal/integrations/vcs"
 	"github.com/multica-ai/multica/server/internal/issuestatus"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -91,7 +92,7 @@ func vcsPullRequestRowToResponse(p db.ListVCSPullRequestsByIssueRow) GitHubPullR
 		}
 		resp.SnapshotAvailable = &available
 		resp.SnapshotFetchedAt = timestampToPtr(p.SnapshotFetchedAt)
-		resp.SnapshotStale = p.SnapshotError != "" || (available && time.Since(p.SnapshotFetchedAt.Time) > prSnapshotStaleThreshold)
+		resp.SnapshotStale = p.SnapshotError != "" || (available && time.Since(p.SnapshotFetchedAt.Time) > ghsnapshot.StaleThreshold)
 		resp.ChecksTotal, resp.ChecksPassed, resp.ChecksFailed, resp.ChecksPending, resp.ChecksRunning = 0, 0, 0, 0, 0
 		resp.ChecksConclusion = nil
 		if available {
@@ -236,8 +237,9 @@ func (h *Handler) HandleVCSWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 // vcsWebhookLookupBudget caps the provider calls one pull request event can make
-// (system-hook access check plus diff stats lookup).
-const vcsWebhookLookupBudget = 5 * time.Second
+// (system-hook access check plus diff stats lookup). A variable so tests can
+// time out a stalled provider sooner.
+var vcsWebhookLookupBudget = 5 * time.Second
 
 // fillVCSPullRequestStats looks up diff stats for providers whose webhook
 // payload omits them (GitLab). The lookup is best effort: on failure the event
@@ -425,26 +427,13 @@ func (h *Handler) mirrorVCSPullRequestCurrent(ctx context.Context, conn db.VcsCo
 		GongfengProjectID:   ev.ProjectID,
 		ConnectionUpdatedAt: conn.UpdatedAt,
 	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Stale delivery or a connection that no longer accepts this repository.
+		return db.VcsPullRequest{}, nil, nil, false, nil
+	}
 	if err != nil {
-		if conn.Provider == "gongfeng" && errors.Is(err, pgx.ErrNoRows) {
-			return db.VcsPullRequest{}, nil, nil, false, nil
-		}
 		slog.Warn("vcs: upsert pr failed", "err", err)
 		return db.VcsPullRequest{}, nil, nil, false, err
-	}
-
-	// Out-of-order guard for the link write. UpsertVCSPullRequest keeps the
-	// newer persisted row on a stale redelivery, so `pr` may reflect a newer
-	// event than this `ev`. Everything the link pass decides below comes from
-	// `ev`, so acting on a stale event would undo what the newer one already
-	// recorded (e.g. a redelivered older event dropping a link the newer title
-	// carries). If the persisted row is strictly newer than this event, the
-	// newer event already linked and published — stop here. (An event with no
-	// usable timestamp falls back to now(), which is never strictly after the
-	// stored value, so it proceeds.)
-	evUpdatedAt := parseGHTimeRequired(ev.UpdatedAt)
-	if pr.PrUpdatedAt.Valid && evUpdatedAt.Valid && pr.PrUpdatedAt.Time.After(evUpdatedAt.Time) {
-		return pr, nil, nil, false, nil
 	}
 
 	// Auto-link to issues by identifiers in the title, branch, and closing

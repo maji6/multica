@@ -61,6 +61,7 @@ func TestDeleteWorkspace_GongfengHookCleanup(t *testing.T) {
 }
 
 func assertGongfengHookCleanup(t *testing.T, deleteWorkspace func(*testing.T, string)) {
+	t.Cleanup(allowLoopbackVCSInstances(t))
 	t.Helper()
 	withVCSBox(t)
 	wsID := dbfx.Insert(t, "workspace", testutil.Cols{

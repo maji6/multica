@@ -15,6 +15,7 @@ import (
 )
 
 func TestGongfengRepositoryImportAndSnapshot(t *testing.T) {
+	t.Cleanup(allowLoopbackVCSInstances(t))
 	ctx := context.Background()
 	withVCSBox(t)
 	issueID := dbfx.Issue(t, "Import an existing Gongfeng MR", testutil.Cols{"status": "in_progress"})
@@ -200,6 +201,7 @@ func TestGongfengSnapshotAvailability(t *testing.T) {
 }
 
 func TestGongfengHistoryPaginationResumesAfterFailure(t *testing.T) {
+	t.Cleanup(allowLoopbackVCSInstances(t))
 	ctx := context.Background()
 	withVCSBox(t)
 	failPageTwo := true
@@ -291,6 +293,7 @@ func TestGongfengHistoryPaginationResumesAfterFailure(t *testing.T) {
 }
 
 func TestGongfengDisconnectWaitsForImportAndRemovesItsData(t *testing.T) {
+	t.Cleanup(allowLoopbackVCSInstances(t))
 	ctx := context.Background()
 	withVCSBox(t)
 	started, release, workerDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -373,6 +376,7 @@ func TestGongfengDisconnectWaitsForImportAndRemovesItsData(t *testing.T) {
 }
 
 func TestGongfengDisconnectRevokesLocallyWithExpiredToken(t *testing.T) {
+	t.Cleanup(allowLoopbackVCSInstances(t))
 	ctx := context.Background()
 	withVCSBox(t)
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

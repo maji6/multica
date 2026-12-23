@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, use, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
 import { toast } from "sonner";
 import { useQuery } from "@tanstack/react-query";
@@ -48,6 +48,8 @@ import { RichContent } from "../../rich-content";
 import { RichContentScrollRootProvider } from "../../rich-content/scroll-root";
 import { copyText } from "@multica/ui/lib/clipboard";
 import { AttachmentList } from "../../issues/components/comment-card";
+import { IssuePeekAnchorScope } from "../../issues/surface/peek-context";
+import { ChatPreviewDockContext } from "../../editor/preview-dock";
 import { PreviewSequenceProvider, collectPreviewSequence } from "../../editor";
 import type { AgentAvailability } from "@multica/core/agents";
 import { resolveFailureReasonKey } from "@multica/core/agents";
@@ -66,7 +68,7 @@ import {
   traceToolArgSummary,
 } from "../../common/task-transcript/trace-event-presenter";
 import { OnboardingStarterCards } from "./onboarding-starter-cards";
-import { TaskStatusPill } from "./task-status-pill";
+import { TaskStatusPill, type TaskStatusPillStageOverrides } from "./task-status-pill";
 import { CHAT_COLUMN, CHAT_GUTTER } from "./chat-column";
 import { FOLLOW_EDGE_THRESHOLD } from "../../common/task-transcript/transcript-follow";
 import { LIVE_END_ROW_ATTR, useStickToBottom } from "./stick-to-bottom";
@@ -76,6 +78,7 @@ import {
   canonicalAnswerText,
   extractCopyText,
   liftLatestNarration,
+  resolveSettledAnswer,
   splitTimeline,
 } from "../lib/copy-text";
 import { stripChatQuickActionsProtocol } from "../lib/quick-actions";
@@ -141,6 +144,12 @@ interface ChatMessageListProps {
   annotations?: Pick<ChatAnnotations, "cardRef" | "captureProps" | "popup" | "revealSourceRef">;
   /** The conversation's wakeups: dividers for wakeup turns, cards under the replies that made them. */
   wakeups?: ChatWakeup[];
+  /** Project workbenches manage promises in the header. Keep their return dividers. */
+  hideWakeupCards?: boolean;
+  /** Optional permanent conversation-start header shown at the top once all older pages are loaded. */
+  listHeader?: ReactNode;
+  /** Optional stage label overrides for the native bottom TaskStatusPill (e.g. Project Lead kickoff). */
+  statusPillLabelOverrides?: TaskStatusPillStageOverrides;
 }
 
 // ─── Virtuoso chrome ─────────────────────────────────────────────────────
@@ -157,10 +166,14 @@ interface ChatMessageListProps {
 
 interface ChatListContext {
   isFetchingOlderMessages: boolean;
+  hasOlderMessages: boolean;
+  listHeader?: ReactNode;
+  footerIsLiveEnd: boolean;
   showStatusPill: boolean;
   pendingTask: ChatPendingTask | null | undefined;
   liveTaskMessages: readonly TaskMessagePayload[] | undefined;
   availability: AgentAvailability | undefined;
+  statusPillLabelOverrides?: TaskStatusPillStageOverrides;
 }
 
 /**
@@ -194,6 +207,7 @@ function ChatListHeader({ context }: { context?: ChatListContext }) {
           {t(($) => $.message_list.loading_older)}
         </div>
       )}
+      {!context?.hasOlderMessages && context?.listHeader}
     </div>
   );
 }
@@ -202,10 +216,12 @@ function AnimatedStatusPillSlot({
   pendingTask,
   taskMessages,
   availability,
+  stageLabelOverrides,
 }: {
   pendingTask: ChatPendingTask;
   taskMessages: readonly TaskMessagePayload[];
   availability: AgentAvailability | undefined;
+  stageLabelOverrides?: TaskStatusPillStageOverrides;
 }) {
   const isPresent = useIsPresent();
   const reduceMotion = useReducedMotion();
@@ -228,6 +244,7 @@ function AnimatedStatusPillSlot({
         pendingTask={pendingTask}
         taskMessages={taskMessages}
         availability={availability}
+        stageLabelOverrides={stageLabelOverrides}
       />
     </motion.div>
   );
@@ -242,7 +259,10 @@ function AnimatedStatusPillSlot({
 // between the final reply (and its follow-up pills) and the composer.
 function ChatListFooter({ context }: { context?: ChatListContext }) {
   return (
-    <div className={cn(CHAT_COLUMN, "pb-4 space-y-4")}>
+    <div
+      className={cn(CHAT_COLUMN, "pb-4 space-y-4")}
+      {...(context?.footerIsLiveEnd ? { [LIVE_END_ROW_ATTR]: "" } : {})}
+    >
       <AnimatePresence initial={false}>
         {context?.showStatusPill && context.pendingTask ? (
           <AnimatedStatusPillSlot
@@ -250,6 +270,7 @@ function ChatListFooter({ context }: { context?: ChatListContext }) {
             pendingTask={context.pendingTask}
             taskMessages={context.liveTaskMessages ?? []}
             availability={context.availability}
+            stageLabelOverrides={context.statusPillLabelOverrides}
           />
         ) : null}
       </AnimatePresence>
@@ -282,6 +303,9 @@ export function ChatMessageList({
   quickActionsPendingMessageId = null,
   annotations,
   wakeups,
+  hideWakeupCards,
+  listHeader,
+  statusPillLabelOverrides,
 }: ChatMessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollContainerEl, setScrollContainerEl] = useState<HTMLDivElement | null>(null);
@@ -320,7 +344,7 @@ export function ChatMessageList({
           : undefined;
 
   const pendingTaskId = pendingTask?.task_id ?? null;
-  const wakeupsBySourceTask = useWakeupsBySourceTask(wakeups);
+  const wakeupsBySourceTask = useWakeupsBySourceTask(hideWakeupCards ? undefined : wakeups);
   const wakeupById = useMemo(() => new Map((wakeups ?? []).map((w) => [w.id, w])), [wakeups]);
 
   // The session's newest assistant turn — the only one whose quick actions can
@@ -375,7 +399,11 @@ export function ChatMessageList({
   // a visible bubble.
   const renderItems: ChatRenderItem[] = useMemo(() => {
     const items: ChatRenderItem[] = messages
-      .filter((message) => message.message_kind !== "onboarding_kickoff")
+      .filter(
+        (message) =>
+          message.message_kind !== "onboarding_kickoff" &&
+          message.message_kind !== "project_kickoff",
+      )
       .map((message) => ({
         key: messageRowKey(message),
         kind: "message" as const,
@@ -416,10 +444,14 @@ export function ChatMessageList({
 
   const listContext: ChatListContext = {
     isFetchingOlderMessages,
+    hasOlderMessages,
+    listHeader,
+    footerIsLiveEnd: renderItems.length === 0,
     showStatusPill,
     pendingTask,
     liveTaskMessages,
     availability,
+    statusPillLabelOverrides,
   };
 
   // Every previewable file in this session, in message order, so opening one
@@ -442,7 +474,7 @@ export function ChatMessageList({
   );
 
   return (
-    <PreviewSequenceProvider items={previewSequence}>
+    <PreviewSequenceProvider items={previewSequence} dock={use(ChatPreviewDockContext)}>
     {/* Positioning box for the floating "Jump to latest" button, so it stays
      *  pinned above the composer instead of scrolling with the rows. */}
     <div ref={annotations?.cardRef} {...annotations?.captureProps} className="relative flex min-h-0 flex-1 flex-col">
@@ -477,6 +509,9 @@ export function ChatMessageList({
       <Virtuoso
         ref={virtuosoRef}
         customScrollParent={scrollContainerEl}
+        // Measure in the same frame as IssueDetail, before LazyRichBlock's
+        // one-shot observer corrects any remaining shift above the reader.
+        skipAnimationFrameInResizeObserver
         data={renderItems}
         firstItemIndex={firstIndex}
         // Open pinned to the newest message. The list is remounted per session
@@ -514,28 +549,30 @@ export function ChatMessageList({
         components={LIST_COMPONENTS}
         itemContent={(_, item) => (
           <div
-            className={cn(CHAT_COLUMN, "py-2")}
+            className={cn(CHAT_COLUMN, "py-[var(--chat-message-padding-y,0.5rem)]")}
             data-mc="chat-message"
             data-role={item.kind === "live" ? "assistant" : item.message.role}
             {...(item.key === liveEndKey ? { [LIVE_END_ROW_ATTR]: "" } : {})}
           >
-            <MessageBubble
-              item={item}
-              isPending={!!pendingTaskId && item.taskId === pendingTaskId}
-              transformContent={transformContent}
-              onQuickAction={onQuickAction}
-              onEditQuickAction={onEditQuickAction}
-              quickActionsDisabled={quickActionsDisabled}
-              onRegenerateQuickActions={onRegenerateQuickActions}
-              latestAssistantMessageId={latestAssistantMessageId}
-              quickActionsPendingMessageId={quickActionsPendingMessageId}
-              starterCardsMessageId={starterCardsMessageId}
-              annotatable={!!annotations}
-              wakeup={item.kind === "message" && item.message.wakeup_id
-                ? wakeupById.get(item.message.wakeup_id)
-                : undefined}
-              createdWakeups={item.taskId ? wakeupsBySourceTask.get(item.taskId) : undefined}
-            />
+            <IssuePeekAnchorScope scope={item.key}>
+              <MessageBubble
+                item={item}
+                isPending={!!pendingTaskId && item.taskId === pendingTaskId}
+                transformContent={transformContent}
+                onQuickAction={onQuickAction}
+                onEditQuickAction={onEditQuickAction}
+                quickActionsDisabled={quickActionsDisabled}
+                onRegenerateQuickActions={onRegenerateQuickActions}
+                latestAssistantMessageId={latestAssistantMessageId}
+                quickActionsPendingMessageId={quickActionsPendingMessageId}
+                starterCardsMessageId={starterCardsMessageId}
+                annotatable={!!annotations}
+                wakeup={item.kind === "message" && item.message.wakeup_id
+                  ? wakeupById.get(item.message.wakeup_id)
+                  : undefined}
+                createdWakeups={item.taskId ? wakeupsBySourceTask.get(item.taskId) : undefined}
+              />
+            </IssuePeekAnchorScope>
           </div>
         )}
       />
@@ -655,9 +692,26 @@ const MessageBubble = memo(function MessageBubble({
 
   const { message } = item;
 
-  // A wakeup turn's input is the runtime's, not something the person wrote.
-  if (message.message_kind === "wakeup") {
+  // A wakeup or project check-in turn's input is the runtime's, not something the person wrote.
+  if (message.message_kind === "wakeup" || message.message_kind === "project_checkin") {
     return <ChatWakeupDivider message={message} wakeup={wakeup} />;
+  }
+
+  // System notices written into a Project main chat (e.g. Lead Agent swap or
+  // flowback rate-limit degradation) render as a subtle centered divider.
+  if (message.message_kind === "project_notice") {
+    return (
+      <div
+        data-testid="project-chat-notice"
+        className="flex items-center gap-3 py-1 text-caption text-muted-foreground"
+      >
+        <div className="h-px flex-1 bg-border/70" />
+        <div className="max-w-[85%] text-center">
+          <RichContent content={message.content} density="compact" phase="settled" />
+        </div>
+        <div className="h-px flex-1 bg-border/70" />
+      </div>
+    );
   }
 
   if (message.role === "user") {
@@ -815,6 +869,7 @@ function AssistantMessage({
           phase={phase}
           isStreaming={!message}
           settledContent={canonicalAnswer}
+          hasQuickActions={(message?.quick_actions?.length ?? 0) > 0}
           sourceId={sourceId}
         />
       )}
@@ -1361,6 +1416,7 @@ function TimelineView({
   attachments,
   phase = "settled",
   settledContent,
+  hasQuickActions = false,
   sourceId,
 }: {
   items: ChatTimelineItem[];
@@ -1368,11 +1424,15 @@ function TimelineView({
   attachments?: import("@multica/core/types").Attachment[];
   phase?: "streaming" | "settled";
   settledContent?: string;
+  hasQuickActions?: boolean;
   sourceId?: string;
 }) {
   if (phase === "settled" && settledContent !== undefined) {
     const { preface, middle } = splitTimeline(items);
     const processItems = [...preface, ...middle];
+    const { answer, stoppedNotice } = resolveSettledAnswer(settledContent, items, {
+      hasQuickActions,
+    });
     return (
       <>
         {processItems.length > 0 && (
@@ -1387,13 +1447,16 @@ function TimelineView({
         )}
         <div key="answer" data-comment-content={sourceId}>
           <RichContent
-            content={settledContent}
+            content={answer}
             attachments={attachments}
             density="compact"
             phase="settled"
             className="leading-relaxed"
           />
         </div>
+        {stoppedNotice && (
+          <div className="text-caption text-muted-foreground">{stoppedNotice}</div>
+        )}
       </>
     );
   }
@@ -1412,17 +1475,23 @@ function TimelineView({
       ? liftLatestNarration(middle)
       : { fold: middle, narration: [] as ChatTimelineItem[] };
 
+  // Preface, fold, and lifted narration all precede a later non-text step by
+  // construction (`splitTimeline`), so they are already complete even while
+  // the run itself is live — passing `settled` guarantees an unclosed fence
+  // inside an earlier step never stays stuck in a generating spinner. Only the
+  // trailing `final` region is actively receiving streamed tokens.
   return (
     <>
       {preface.length > 0 && (
-        <RichContent
-          key="preface"
-          content={preface.map((t) => t.content ?? "").join("")}
-          attachments={attachments}
-          density="compact"
-          phase={phase}
-          className="leading-relaxed"
-        />
+        <IssuePeekAnchorScope key="preface" scope="preface">
+          <RichContent
+            content={preface.map((t) => t.content ?? "").join("")}
+            attachments={attachments}
+            density="compact"
+            phase="settled"
+            className="leading-relaxed"
+          />
+        </IssuePeekAnchorScope>
       )}
       {fold.length > 0 && (
         <OuterProcessFold
@@ -1430,18 +1499,19 @@ function TimelineView({
           items={fold}
           isStreaming={!!isStreaming}
           attachments={attachments}
-          phase={phase}
+          phase="settled"
         />
       )}
       {narration.length > 0 && (
-        <RichContent
-          key={`narration:${narration[0]!.seq}`}
-          content={narration.map((t) => t.content ?? "").join("")}
-          attachments={attachments}
-          density="compact"
-          phase={phase}
-          className="leading-relaxed"
-        />
+        <IssuePeekAnchorScope key={`narration:${narration[0]!.seq}`} scope={`narration:${narration[0]!.seq}`}>
+          <RichContent
+            content={narration.map((t) => t.content ?? "").join("")}
+            attachments={attachments}
+            density="compact"
+            phase="settled"
+            className="leading-relaxed"
+          />
+        </IssuePeekAnchorScope>
       )}
       {hasFinalText && (
         // Same element type as the settled answer so the handoff keeps it mounted.
@@ -1644,12 +1714,14 @@ function MiddleTextRow({
 }) {
   return (
     <div className="py-0.5 text-caption text-muted-foreground">
-      <RichContent
-        content={item.content ?? ""}
-        attachments={attachments}
-        density="compact"
-        phase={phase}
-      />
+      <IssuePeekAnchorScope scope={`step:${item.seq}`}>
+        <RichContent
+          content={item.content ?? ""}
+          attachments={attachments}
+          density="compact"
+          phase={phase}
+        />
+      </IssuePeekAnchorScope>
     </div>
   );
 }

@@ -141,6 +141,7 @@ func TestGongfengImportPreservesKnownHeadAndResetsFailuresOnNewHead(t *testing.T
 }
 
 func TestGongfengWorkerKeepsTrailingRefreshForTerminalHead(t *testing.T) {
+	t.Cleanup(allowLoopbackVCSInstances(t))
 	withVCSBox(t)
 	var advanced atomic.Bool
 	var projects, checksA, checksB atomic.Int32
@@ -232,6 +233,7 @@ func TestGongfengWorkerKeepsTrailingRefreshForTerminalHead(t *testing.T) {
 }
 
 func TestGongfengRateLimitAppliesAcrossJobsAndAllowsOtherConnections(t *testing.T) {
+	t.Cleanup(allowLoopbackVCSInstances(t))
 	withVCSBox(t)
 	var calls, otherCalls atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

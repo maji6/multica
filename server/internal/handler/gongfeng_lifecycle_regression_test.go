@@ -18,6 +18,7 @@ import (
 )
 
 func TestGongfengStoppedRepositoryFencesLateWorkWhenCleanupFails(t *testing.T) {
+	t.Cleanup(allowLoopbackVCSInstances(t))
 	ctx := context.Background()
 	withVCSBox(t)
 	var providerCalls int
@@ -77,6 +78,7 @@ func TestGongfengStoppedRepositoryFencesLateWorkWhenCleanupFails(t *testing.T) {
 }
 
 func TestGongfengRepositoryListKeepsSelectionsWhenBrowseFails(t *testing.T) {
+	t.Cleanup(allowLoopbackVCSInstances(t))
 	ctx := context.Background()
 	withVCSBox(t)
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
@@ -213,6 +215,7 @@ func TestGongfengDisconnectWaitsForOlderMirrorTransaction(t *testing.T) {
 }
 
 func TestGongfengDisconnectWaitsForRemoteHookCreationAndRemovesExactCallback(t *testing.T) {
+	t.Cleanup(allowLoopbackVCSInstances(t))
 	ctx := context.Background()
 	withVCSBox(t)
 	started := make(chan struct{})
