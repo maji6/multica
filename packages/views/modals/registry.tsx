@@ -21,7 +21,6 @@ import { DeleteIssueConfirmModal } from "./delete-issue-confirm";
 import { RunConfirmModal } from "./run-confirm";
 import { InboxSnoozeDialog } from "../inbox/components/inbox-snooze-dialog";
 import { WorkflowHandoffModal } from "./workflow-handoff";
-import { LimitRecoveryDialog } from "./limit-recovery-dialog";
 import { ThemeStoreModal } from "../settings/components/themes-dialog";
 
 type ActiveModalName = NonNullable<ReturnType<typeof useModalStore.getState>["modal"]>;
@@ -88,20 +87,10 @@ export function ModalRegistry() {
     };
 
     switch (currentModal) {
-      // Both modal types open the same shell so the in-modal mode switch is
-      // instant — only the inner panel swaps, the Dialog Root stays mounted.
+      // Both modal names route to the unified CreateIssueDialog (the legacy
+      // `quick-create-issue` alias stays supported so older callers/recovery
+      // payloads normalize seamlessly without losing seed fields).
       case "create-issue":
-        activeModal = (
-          <CreateIssueDialog
-            key={sessionKey}
-            open={isOpen}
-            onClose={close}
-            onOpenChangeComplete={handleOpenChangeComplete}
-            initialMode="manual"
-            data={currentData}
-          />
-        );
-        break;
       case "quick-create-issue":
         activeModal = (
           <CreateIssueDialog
@@ -109,7 +98,6 @@ export function ModalRegistry() {
             open={isOpen}
             onClose={close}
             onOpenChangeComplete={handleOpenChangeComplete}
-            initialMode="agent"
             data={currentData}
           />
         );
@@ -320,7 +308,6 @@ export function ModalRegistry() {
   return (
     <>
       {activeModal}
-      <LimitRecoveryDialog />
       {FoldersHost && <FoldersHost />}
       {SecretScanningHost && <SecretScanningHost />}
     </>

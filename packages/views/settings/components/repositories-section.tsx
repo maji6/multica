@@ -526,7 +526,7 @@ export function RepositoriesSection({ connection }: { connection: ReturnType<typ
             return (
               <div
                 key={`${index}:${repository.url}`}
-                className="flex min-h-14 items-center gap-3 px-4 py-2.5"
+                className="flex min-h-14 items-center gap-3 px-4 py-3"
               >
                 <span
                   aria-hidden="true"
@@ -781,7 +781,7 @@ export function RepositoriesSection({ connection }: { connection: ReturnType<typ
                     <label
                       key={repository.id}
                       htmlFor={`github-repository-${repository.id}`}
-                      className="flex items-start gap-3 px-6 py-3.5"
+                      className="flex items-start gap-3 px-6 py-3"
                     >
                       <Checkbox
                         id={`github-repository-${repository.id}`}

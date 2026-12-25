@@ -1,8 +1,12 @@
 import { cloneElement, forwardRef, useEffect, useRef, useImperativeHandle } from "react";
-import { beforeEach, describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { ApiError } from "@multica/core/api/errors";
+import { docDetailOptions } from "@multica/core/docs";
 import { I18nProvider } from "@multica/core/i18n/react";
 import { useCommentComposerStore } from "@multica/core/issues/stores";
+import { configureShortcutPlatform, createShortcutChord, useShortcutStore } from "@multica/core/shortcuts";
 import type { UploadResult } from "@multica/core/hooks/use-file-upload";
 import type { DraftUpload } from "@multica/core/drafts";
 import enCommon from "../../locales/en/common.json";
@@ -257,8 +261,11 @@ vi.mock("@multica/core/chat", () => {
     removeInputDraftUpload: vi.fn(),
     clearInputDraft: vi.fn(),
   };
+  const noRecentContexts: never[] = [];
   return {
     DRAFT_NEW_SESSION: "__draft_new__",
+    useRecentContextStore: () => noRecentContexts,
+    selectRecentContexts: () => () => noRecentContexts,
     useChatStore: Object.assign(
       (selector?: (s: typeof state) => unknown) =>
         selector ? selector(state) : state,
@@ -268,6 +275,8 @@ vi.mock("@multica/core/chat", () => {
 });
 
 import { ChatInput } from "./chat-input";
+import { useChatContextItems } from "./use-chat-context-items";
+import { NavigationProvider, type NavigationAdapter } from "../../navigation";
 import { useChatStore } from "@multica/core/chat";
 import { useCommentDraftStore } from "@multica/core/issues/stores";
 import { composeAnnotatedReply } from "@multica/core/drafts/reply-annotation";
@@ -408,16 +417,31 @@ function element(props: Partial<React.ComponentProps<typeof ChatInput>>) {
   );
 }
 
-it("hands the caller's skills to the `/` picker", () => {
+it("exposes the editor area and the add menu separately from submit", () => {
+  const { container } = renderInput();
+  const composer = container.querySelector('[data-mc="chat-input"]')!;
+  const add = composer.querySelector<HTMLButtonElement>('[data-mc="chat-add"]');
+  expect(add).toHaveAttribute("aria-haspopup", "menu");
+  const editor = composer.querySelector('[data-mc="chat-input-editor"]');
+  expect(editor).toBeInTheDocument();
+  expect(editor).not.toContainElement(add);
+});
+
+it("keeps the `/` menu off while handing the caller's skills to the `$` picker", () => {
   const skills = [{ id: "s1", name: "review-patch", description: "" }];
   renderInput({ slashSkills: skills });
-  expect(editorProps.last?.enableSlashCommands).toBe(true);
+  expect(editorProps.last?.enableSlashCommands).toBeUndefined();
+  expect(editorProps.last?.slashCommandMode).toBeUndefined();
+  expect(editorProps.last?.disableSkills).toBe(false);
+  expect(editorProps.last?.skillPickerMode).toBe("execute");
   expect(editorProps.last?.slashSkills).toBe(skills);
 });
 
-it("has no `/` picker when the caller passes no skills (Agent Builder)", () => {
+it("disables both `/` and `$` pickers when the caller passes no skills (Agent Builder)", () => {
   renderInput({ draftKeyOverride: "agent-builder:builder-session" });
-  expect(editorProps.last?.enableSlashCommands).toBe(false);
+  expect(editorProps.last?.enableSlashCommands).toBeUndefined();
+  expect(editorProps.last?.slashCommandMode).toBeUndefined();
+  expect(editorProps.last?.disableSkills).toBe(true);
 });
 
 describe("ChatInput annotations", () => {
@@ -467,6 +491,148 @@ describe("ChatInput annotations", () => {
     expect(sent).toBe(composeAnnotatedReply("Also check retries", [annotation]));
     expect(sent.startsWith("> Use the cache")).toBe(true);
     expect(useCommentDraftStore.getState().getAnnotations(key)).toHaveLength(1);
+  });
+
+  it("restores full text and annotations on rejected send under optimisticClear without duplicating quotes", async () => {
+    let attempt = 0;
+    const onSend = vi.fn<ChatInputOnSend>(() => {
+      attempt += 1;
+      return attempt > 1;
+    });
+    renderInput({ onSend, annotations: slot, optimisticClear: true });
+
+    fireEvent.change(screen.getByTestId("editor"), { target: { value: "Also check retries" } });
+    fireEvent.click(lastButton());
+
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    // Full snapshot restored cleanly: raw draft text + structured annotation.
+    await waitFor(() =>
+      expect(useCommentDraftStore.getState().getAnnotations(key)).toHaveLength(1),
+    );
+    expect(useChatStore.getState().inputDrafts["session-1"]).toBe("Also check retries");
+    expect(editorState.adopted).toContain("Also check retries");
+
+    // Retrying sends the exact composed annotated reply once without doubling quotes.
+    fireEvent.click(lastButton());
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(2));
+    expect(onSend.mock.calls[1]![0]).toBe(
+      composeAnnotatedReply("Also check retries", [annotation]),
+    );
+  });
+
+  it("restores annotation-only draft under optimisticClear without flattening quote into editor text", async () => {
+    const onSend = vi.fn<ChatInputOnSend>(() => false);
+    renderInput({ onSend, annotations: slot, optimisticClear: true });
+
+    await waitFor(() => expect(lastButton()).not.toBeDisabled());
+    fireEvent.click(lastButton());
+
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(useCommentDraftStore.getState().getAnnotations(key)).toHaveLength(1),
+    );
+    expect(useChatStore.getState().inputDrafts["session-1"] ?? "").toBe("");
+    expect(editorState.adopted).toEqual([]);
+  });
+
+  it("protects a newly typed draft when an optimisticClear send with annotations rejects", async () => {
+    let rejectSend!: (accepted: boolean) => void;
+    const onSend = vi.fn<ChatInputOnSend>(
+      () => new Promise<boolean>((resolve) => { rejectSend = resolve; }),
+    );
+    renderInput({ onSend, annotations: slot, optimisticClear: true });
+
+    fireEvent.change(screen.getByTestId("editor"), { target: { value: "Old message" } });
+    fireEvent.click(lastButton());
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(useChatStore.getState().inputDrafts["session-1"]).toBeUndefined();
+
+    // User immediately begins typing a brand-new draft before the failed send settles.
+    fireEvent.change(screen.getByTestId("editor"), { target: { value: "Fresh draft" } });
+
+    await act(async () => {
+      rejectSend(false);
+    });
+
+    expect(useChatStore.getState().inputDrafts["session-1"]).toBe("Fresh draft");
+    expect(useCommentDraftStore.getState().getAnnotations(key)).toEqual([]);
+    expect(editorState.adopted).toEqual([]);
+  });
+
+  it("restores draft on Stop before server dispatch, and skips local rollback when owner suppresses it", async () => {
+    // Case 1: Stop clicked while send has not reached server (no suppressLocalRollback).
+    useCommentDraftStore.setState({ drafts: {} });
+    let resolveFirst!: (accepted: boolean) => void;
+    const onSendFirst = vi.fn<ChatInputOnSend>(
+      () => new Promise<boolean>((resolve) => { resolveFirst = resolve; }),
+    );
+    const onStop = vi.fn();
+    const firstRender = renderInput({
+      onSend: onSendFirst,
+      onStop,
+      canStopSubmitting: false,
+      optimisticClear: true,
+    });
+
+    fireEvent.change(screen.getByTestId("editor"), { target: { value: "Unsent first turn" } });
+    fireEvent.click(lastButton());
+    await waitFor(() => expect(onSendFirst).toHaveBeenCalledTimes(1));
+    expect(useChatStore.getState().inputDrafts["session-1"]).toBeUndefined();
+
+    // Once the send is in flight, controller enables canStopSubmitting so Stop is clickable.
+    firstRender.rerender(
+      <I18nProvider locale="en" resources={TEST_RESOURCES}>
+        <ChatInput
+          onSend={onSendFirst}
+          onStop={onStop}
+          canStopSubmitting
+          optimisticClear
+        />
+      </I18nProvider>,
+    );
+
+    // Click Stop button while in-flight -> resolves false without suppressLocalRollback.
+    fireEvent.click(screen.getByRole("button", { name: enChat.input.stop_tooltip }));
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst(false);
+    });
+    await waitFor(() =>
+      expect(useChatStore.getState().inputDrafts["session-1"]).toBe("Unsent first turn"),
+    );
+    expect(editorState.adopted).toContain("Unsent first turn");
+    firstRender.unmount();
+
+    // Case 2: Server cancel/restore owns rollback (suppressLocalRollback: true) — same for Stop button and Esc.
+    editorState.adopted.length = 0;
+    let resolveSecond!: (accepted: boolean) => void;
+    const onSendSecond = vi.fn<ChatInputOnSend>(
+      (_content, _ids, commitInput) =>
+        new Promise<boolean>((resolve) => {
+          resolveSecond = (accepted) => {
+            commitInput({ suppressLocalRollback: true });
+            resolve(accepted);
+          };
+        }),
+    );
+    renderInput({
+      onSend: onSendSecond,
+      onStop,
+      canStopSubmitting: false,
+      optimisticClear: true,
+    });
+
+    fireEvent.change(screen.getByTestId("editor"), { target: { value: "Server owned stop" } });
+    fireEvent.click(lastButton());
+    await waitFor(() => expect(onSendSecond).toHaveBeenCalledTimes(1));
+    expect(useChatStore.getState().inputDrafts["session-1"]).toBeUndefined();
+
+    await act(async () => {
+      resolveSecond(false);
+    });
+    expect(useChatStore.getState().inputDrafts["session-1"]).toBeUndefined();
+    expect(editorState.adopted).toEqual([]);
   });
 
   it("leaves sends untouched without an annotation slot", async () => {
@@ -815,9 +981,95 @@ describe("ChatInput page context", () => {
     (useChatStore.getState() as unknown as { activeSessionId: string | null }).activeSessionId = "session-1";
   });
 
-  it("offers nothing off an issue or project page", () => {
+  it("hides the button when there is no page context", () => {
     renderInput({ pageContext: null });
     expect(screen.queryByRole("button", { name: "Add this page as context" })).not.toBeInTheDocument();
+  });
+
+  it.each(["button", "Tab"])("sends the document attached via %s as a doc mention", async (trigger) => {
+    const onSend = vi.fn<ChatInputOnSend>(() => true);
+    renderInput({ onSend, pageContext: { id: "doc-1", type: "doc", label: "Release notes", group: "current" } });
+
+    const editor = screen.getByTestId("editor");
+    if (trigger === "Tab") fireEvent.keyDown(editor, { key: "Tab" });
+    else fireEvent.click(screen.getByRole("button", { name: "Add this page as context" }));
+    expect(pageChip()).toHaveTextContent("Release notes");
+    fireEvent.change(editor, { target: { value: "Summarize this" } });
+    fireEvent.click(sendButton());
+
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend.mock.calls[0]![0]).toBe("[Release notes](mention://doc/doc-1)\n\nSummarize this");
+  });
+
+  it("sends an attached private document without its title", async () => {
+    const onSend = vi.fn<ChatInputOnSend>(() => true);
+    renderInput({ onSend, pageContext: { id: "doc-1", type: "doc", label: "Salary review", group: "current", privateDoc: true } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add this page as context" }));
+    expect(pageChip()).toHaveTextContent("Salary review");
+    fireEvent.change(screen.getByTestId("editor"), { target: { value: "Summarize this" } });
+    fireEvent.click(sendButton());
+
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend.mock.calls[0]![0]).toBe("[Private doc](mention://doc/doc-1)\n\nSummarize this");
+  });
+
+  describe("with the open document read from the cache", () => {
+    const { queryKey } = docDetailOptions("ws", "doc-1");
+    const openDoc = { id: "doc-1", title: "Release notes", visibility: "workspace" };
+    const navigation: NavigationAdapter = {
+      push: vi.fn(), replace: vi.fn(), back: vi.fn(),
+      pathname: "/ws/docs/doc-1", searchParams: new URLSearchParams(), hash: "",
+      getShareableUrl: (path) => path,
+    };
+
+    function DocComposer({ onSend }: { onSend: ChatInputOnSend }) {
+      const pageContext = useChatContextItems("ws", false).find((item) => item.group === "current") ?? null;
+      return <ChatInput onSend={onSend} uploadEnabled agentName="Multica" pageContext={pageContext} />;
+    }
+
+    function renderDocComposer() {
+      const client = new QueryClient();
+      client.setQueryData<unknown>(queryKey, openDoc);
+      const onSend = vi.fn<ChatInputOnSend>(() => true);
+      render(
+        <QueryClientProvider client={client}>
+          <NavigationProvider value={navigation}>
+            <I18nProvider locale="en" resources={TEST_RESOURCES}>
+              <DocComposer onSend={onSend} />
+            </I18nProvider>
+          </NavigationProvider>
+        </QueryClientProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Add this page as context" }));
+      expect(pageChip()).toHaveTextContent("Release notes");
+      const refresh = (queryFn: () => Promise<unknown>) =>
+        act(async () => {
+          await client.fetchQuery<unknown>({ queryKey, queryFn, retry: false }).catch(() => undefined);
+          // Observers hear about the result on the next macrotask.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+      return { onSend, refresh };
+    }
+
+    it("still sends the attached document after a refresh fails and recovers", async () => {
+      const { onSend, refresh } = renderDocComposer();
+      await refresh(() => Promise.reject(new ApiError("unavailable", 503, "Service Unavailable")));
+      expect(pageChip()).toHaveTextContent("Release notes");
+      await refresh(() => Promise.resolve(openDoc));
+
+      fireEvent.change(screen.getByTestId("editor"), { target: { value: "Summarize this" } });
+      fireEvent.click(sendButton());
+      await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+      expect(onSend.mock.calls[0]![0]).toBe("[Release notes](mention://doc/doc-1)\n\nSummarize this");
+    });
+
+    it("drops the attached document once a refresh answers 404", async () => {
+      const { refresh } = renderDocComposer();
+      await refresh(() => Promise.reject(new ApiError("not found", 404, "Not Found")));
+      await waitFor(() => expect(pageChip()).toBeNull());
+      expect(screen.queryByRole("button", { name: "Add this page as context" })).not.toBeInTheDocument();
+    });
   });
 
   it("Tab in the editor attaches the page and sends it ahead of the message, once", async () => {
@@ -1219,6 +1471,56 @@ describe("ChatInput project context", () => {
     expect(useCommentComposerStore.getState().runningAgentReply).toBe("after_run");
     fireEvent.change(editor, { target: { value: "next one queues again" } });
     expect(screen.getByRole("button", { name: "Queue message" })).toBeInTheDocument();
+  });
+
+  describe("alternate send preview", () => {
+    const running = { isRunning: true, allowSubmitWhileRunning: true, canSteerWhileRunning: true };
+
+    afterEach(() => {
+      configureShortcutPlatform(null);
+      act(() => useShortcutStore.getState().resetShortcut("send"));
+    });
+
+    it("previews Queue only while Option and Command are held, and clears on blur", () => {
+      configureShortcutPlatform("macos");
+      renderInput(running);
+      const editor = screen.getByTestId("editor");
+      fireEvent.change(editor, { target: { value: "follow-up" } });
+      const send = screen.getByRole("button", { name: "Steer" });
+      fireEvent.keyDown(editor, { key: "Alt", altKey: true });
+      expect(send).toHaveTextContent("Steer");
+      fireEvent.keyDown(editor, { key: "Meta", altKey: true, metaKey: true });
+      expect(send).toHaveTextContent("Queue");
+      expect(send).toHaveAccessibleName("Queue message");
+      fireEvent.keyUp(editor, { key: "Alt", metaKey: true });
+      expect(send).toHaveTextContent("Steer");
+      fireEvent.keyDown(editor, { key: "Alt", altKey: true, metaKey: true });
+      expect(send).toHaveTextContent("Queue");
+      fireEvent.blur(window);
+      expect(send).toHaveAccessibleName("Steer");
+    });
+
+    it("clicks the previewed action without changing the default", async () => {
+      configureShortcutPlatform("windows");
+      useCommentComposerStore.setState({ runningAgentReply: "after_run" });
+      const onSend = vi.fn();
+      renderInput({ ...running, onSend });
+      fireEvent.change(screen.getByTestId("editor"), { target: { value: "follow-up" } });
+      fireEvent.keyDown(window, { key: "Alt", ctrlKey: true, altKey: true });
+      fireEvent.click(screen.getByRole("button", { name: "Steer" }));
+      await waitFor(() => expect(onSend.mock.calls[0]?.[4]).toEqual({ queue: false, preserveOrder: false }));
+      expect(useCommentComposerStore.getState().runningAgentReply).toBe("after_run");
+    });
+
+    it("follows plain Enter bindings and never overrides a forced queue", () => {
+      useShortcutStore.getState().setShortcut("send", createShortcutChord("Enter"));
+      const { rerender } = renderInput(running);
+      fireEvent.change(screen.getByTestId("editor"), { target: { value: "follow-up" } });
+      fireEvent.keyDown(window, { key: "Alt", altKey: true });
+      expect(screen.getByRole("button", { name: "Queue message" })).toHaveTextContent("Queue");
+      rerender(element({ ...running, canSteerWhileRunning: false }));
+      expect(screen.getByRole("button", { name: "Queue message" })).toHaveTextContent("Queue");
+    });
   });
 
   it("sends the opposite mode via onAlternateSubmit without mutating the preference", async () => {

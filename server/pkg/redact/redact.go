@@ -17,8 +17,10 @@ import (
 // the whole match when there is none, and placeholder (replacement when empty)
 // replaces that span. literals (case-sensitive) and foldLiteral (ASCII
 // case-insensitive) skip the regex when no required substring is present.
+// proseRe, when set, replaces re in Prose.
 type secretPattern struct {
 	re          *regexp.Regexp
+	proseRe     *regexp.Regexp
 	replacement string
 	rule        string
 	placeholder string
@@ -153,15 +155,20 @@ var patterns = []secretPattern{
 		replacement: "[REDACTED JWT]",
 	},
 
-	// Generic "Bearer <token>" in output
+	// Generic "Bearer <token>" in output. It runs before the rules below so a
+	// known token inside an opaque one does not split it. Prose wants 20
+	// characters on the same line, so "a Bearer token" stays readable.
 	{
 		re:          regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*\b`),
+		proseRe:     regexp.MustCompile(`(?i)\bBearer[ \t]+[A-Za-z0-9\-._~+/]{20,}=*`),
 		replacement: "Bearer [REDACTED]",
 	},
 
-	// Connection strings with embedded passwords
+	// Connection strings with embedded passwords, with or without a user name
+	// (rediss://:password@host). A password may contain "/", but not "?" or "#"
+	// after it: postgres://localhost:5432/app?email=a@example.com has none.
 	{
-		re:          regexp.MustCompile(`(?i)(?:postgres|mysql|mongodb|redis|amqp)(?:ql)?://[^:\s]+:(?P<secret>[^@\s]+)@`),
+		re:          regexp.MustCompile(`(?i)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?)://[^:/\s]*:(?P<secret>[^@/\s]+(?:/[^@?#\s]*)?|/[^@?#\s]*)@`),
 		replacement: "[REDACTED CONNECTION STRING]@",
 		rule:        RuleConnectionPassword,
 		placeholder: "[REDACTED PASSWORD]",
@@ -196,6 +203,43 @@ var patterns = []secretPattern{
 		placeholder: "[REDACTED_HUGGING_FACE_TOKEN]",
 		literals:    []string{"hf_"},
 	},
+
+	// xAI API keys: xai- followed by exactly 80 letters, digits and
+	// underscores. Its position, the kept JSON control escape and the
+	// placeholder without spaces follow the npm token rule above.
+	{
+		re:          regexp.MustCompile(`(?:\b|(\\[bfnrt]))(?P<secret>xai-[0-9A-Za-z_]{80})\b`),
+		replacement: "${1}[REDACTED_XAI_API_KEY]",
+		rule:        RuleXAIKey,
+		placeholder: "[REDACTED_XAI_API_KEY]",
+		literals:    []string{"xai-"},
+	},
+
+	// DigitalOcean tokens: a personal access token (dop_v1_), an OAuth access
+	// token (doo_v1_) or an OAuth refresh token (dor_v1_), each followed by 64
+	// lowercase hex characters. Its position, the kept JSON control escape and
+	// the placeholder without spaces follow the npm token rule above.
+	{
+		re:          regexp.MustCompile(`(?:\b|(\\[bfnrt]))(?P<secret>do[por]_v1_[0-9a-f]{64})\b`),
+		replacement: "${1}[REDACTED_DIGITALOCEAN_TOKEN]",
+		rule:        RuleDigitalOceanToken,
+		placeholder: "[REDACTED_DIGITALOCEAN_TOKEN]",
+		literals:    []string{"dop_v1_", "doo_v1_", "dor_v1_"},
+	},
+
+	// Shopify tokens: an access token (shpat_, shpca_, shppa_, shpua_), a
+	// refresh token (shprt_) or a shared secret (shpss_), each followed by
+	// exactly 32 hex characters. Shopify documents these values as opaque, so
+	// the body shape is a detection assumption, not a guarantee. Its position,
+	// the kept JSON control escape and the placeholder without spaces follow
+	// the npm token rule above.
+	{
+		re:          regexp.MustCompile(`(?:\b|(\\[bfnrt]))(?P<secret>shp(?:at|ca|pa|ua|rt|ss)_[0-9a-fA-F]{32})\b`),
+		replacement: "${1}[REDACTED_SHOPIFY_TOKEN]",
+		rule:        RuleShopifyToken,
+		placeholder: "[REDACTED_SHOPIFY_TOKEN]",
+		literals:    []string{"shpat_", "shpca_", "shppa_", "shpua_", "shprt_", "shpss_"},
+	},
 }
 
 // Rules Find reports. JWTs, Bearer headers and KEY=value pairs are masked in
@@ -215,6 +259,9 @@ const (
 	RuleNPMToken           = "npm_token"
 	RuleConnectionPassword = "connection_string_password"
 	RuleHuggingFaceToken   = "huggingface_token"
+	RuleXAIKey             = "xai_api_key"
+	RuleDigitalOceanToken  = "digitalocean_token"
+	RuleShopifyToken       = "shopify_token"
 )
 
 // Match is one secret Find located. Start and End are byte offsets of the
@@ -511,6 +558,10 @@ func Mask(m Match) string {
 	switch {
 	case strings.HasPrefix(v, "AKIA") || strings.HasPrefix(v, "AIza"):
 		prefix = v[:4]
+	case m.Rule == RuleXAIKey:
+		// The key body may hold underscores, which maskPrefix would read as
+		// more prefix and show.
+		prefix = "xai-"
 	default:
 		prefix = maskPrefix.FindString(v)
 	}
@@ -521,6 +572,10 @@ func Mask(m Match) string {
 	return prefix + "••••••••" + string(rest[len(rest)-4:])
 }
 
+// credentialNames are the variable names, or endings of names, whose value is
+// masked whatever it looks like.
+const credentialNames = `API_KEY|API_SECRET|SECRET_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|DATABASE_URL|DB_PASSWORD|DB_URL|REDIS_URL|PASSWORD|TOKEN`
+
 // The generic rule runs last so specific rules can label credentials first.
 // Keep this in sync with packages/core/security/redact-secrets.ts: transcripts
 // may pass through both implementations.
@@ -529,9 +584,19 @@ func Mask(m Match) string {
 // its exact case: a looser match such as `\[REDACTED[^\]]*\]` would pass
 // `PASSWORD=[REDACTED hunter2]` through untouched.
 var credentialAssignment = regexp.MustCompile(
-	`(?i)(\b[A-Z0-9_]*(?:API_KEY|API_SECRET|SECRET_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|DATABASE_URL|DB_PASSWORD|DB_URL|REDIS_URL|PASSWORD|TOKEN)\s*[=:]\s*)` +
-		`(?:(["']?)(?-i:(\[REDACTED(?: (?:API KEY|AWS KEY|AWS SECRET|BASE64 SECRET|CONNECTION STRING|CREDENTIAL|DEPTH LIMIT|GITHUB TOKEN|GITLAB TOKEN|GOOGLE API KEY|JWT|PRIVATE KEY|SLACK TOKEN|STRIPE KEY|URL CREDENTIALS)|_MULTICA_TOKEN|_HUGGING_FACE_TOKEN|_NPM_TOKEN)?\]))(\S*)|\S+)`,
+	`(?i)(\b[A-Z0-9_]*(?:` + credentialNames + `)\s*[=:]\s*)` +
+		`(?:(["']?)(?-i:(` + Marker + `))(\S*)|\S+)`,
 )
+
+// Marker is a case-sensitive regular expression matching exactly the markers
+// Text writes in place of a secret. Code that renders redacted text again uses
+// it to leave those markers whole; add a new label here, not there.
+const Marker = `\[REDACTED(?: (?:API KEY|AWS KEY|AWS SECRET|BASE64 SECRET|CONNECTION STRING|CREDENTIAL|DEPTH LIMIT|GITHUB TOKEN|GITLAB TOKEN|GOOGLE API KEY|JWT|PRIVATE KEY|SLACK TOKEN|STRIPE KEY|URL CREDENTIALS)|_MULTICA_TOKEN|_HUGGING_FACE_TOKEN|_NPM_TOKEN|_XAI_API_KEY|_DIGITALOCEAN_TOKEN|_SHOPIFY_TOKEN)?\]`
+
+var exactMarker = regexp.MustCompile(`^(?:` + Marker + `)$`)
+
+// IsMarker reports whether v is exactly one of the markers Text writes.
+func IsMarker(v string) bool { return exactMarker.MatchString(v) }
 
 // maxRedactDepth bounds the walk in redactValue. Tool inputs are decoded from
 // daemon-supplied JSON, so nesting depth is attacker-influenced; without a
@@ -566,6 +631,12 @@ func redactMap(m map[string]any, depth int) map[string]any {
 	}
 	out := make(map[string]any, len(m))
 	for k, v := range m {
+		if k == "value" {
+			if value, ok := v.(string); ok {
+				name, _ := m["name"].(string)
+				v = maskEnvValue(name, value)
+			}
+		}
 		out[k] = redactValue(v, depth+1)
 	}
 	return out
@@ -603,6 +674,9 @@ func redactValue(v any, depth int) any {
 	case map[string]string:
 		out := make(map[string]string, len(t))
 		for k, e := range t {
+			if k == "value" {
+				e = maskEnvValue(t["name"], e)
+			}
 			out[k] = Text(e)
 		}
 		return out
@@ -624,14 +698,36 @@ func redactValue(v any, depth int) any {
 // running the agent. Transcript visibility is an authorization concern and is
 // handled at that layer, not by string replacement here.
 func Text(s string) string {
-	return redactText(s, 0)
+	return redactText(s, 0, false)
 }
 
-func redactText(s string, depth int) string {
+func redactText(s string, depth int, prose bool) string {
 	for _, p := range patterns {
-		s = p.re.ReplaceAllString(s, p.replacement)
+		re := p.re
+		if prose && p.proseRe != nil {
+			re = p.proseRe
+		}
+		s = re.ReplaceAllString(s, p.replacement)
 	}
-	s = credentialAssignment.ReplaceAllStringFunc(s, func(match string) string {
+	s = EnvPairs(s)
+	if prose {
+		s = maskProseAssignments(s)
+	} else {
+		s = maskAssignments(s)
+	}
+	if depth >= maxBase64Depth {
+		return s
+	}
+	return base64Run.ReplaceAllStringFunc(s, func(run string) string {
+		if base64HidesSecret(run, depth, prose) {
+			return base64Placeholder
+		}
+		return run
+	})
+}
+
+func maskAssignments(s string) string {
+	return credentialAssignment.ReplaceAllStringFunc(s, func(match string) string {
 		parts := credentialAssignment.FindStringSubmatch(match)
 		assignment, quote, marker, suffix := parts[1], parts[2], parts[3], parts[4]
 		// Preserve a complete marker only when it is the whole value.
@@ -639,15 +735,6 @@ func redactText(s string, depth int) string {
 			return match
 		}
 		return assignment + "[REDACTED CREDENTIAL]"
-	})
-	if depth >= maxBase64Depth {
-		return s
-	}
-	return base64Run.ReplaceAllStringFunc(s, func(run string) string {
-		if base64HidesSecret(run, depth) {
-			return base64Placeholder
-		}
-		return run
 	})
 }
 
@@ -681,7 +768,7 @@ var (
 	base64URLAlphabet = strings.NewReplacer("-", "+", "_", "/")
 )
 
-func base64HidesSecret(run string, depth int) bool {
+func base64HidesSecret(run string, depth int, prose bool) bool {
 	compact := strings.TrimRight(base64LineBreaks.Replace(run), "=")
 	if len(compact) < minBase64Run || len(compact) > maxBase64Run || !mixedCase(compact) {
 		return false
@@ -697,7 +784,7 @@ func base64HidesSecret(run string, depth int) bool {
 		if err != nil {
 			continue
 		}
-		if textHidesSecret(decoded, depth) {
+		if textHidesSecret(decoded, depth, prose) {
 			return true
 		}
 	}
@@ -728,7 +815,7 @@ const minBase64Text = 12
 // lines swallowed with it decode to junk bytes around the real text, so the
 // junk splits the stretches rather than disqualifying the run; binary rarely
 // holds a stretch long enough to scan, and never one that matches a secret.
-func textHidesSecret(b []byte, depth int) bool {
+func textHidesSecret(b []byte, depth int, prose bool) bool {
 	start := 0
 	for i := 0; i <= len(b); {
 		size := 1
@@ -742,7 +829,7 @@ func textHidesSecret(b []byte, depth int) bool {
 		}
 		if i-start >= minBase64Text {
 			text := string(b[start:i])
-			if redactText(text, depth+1) != text {
+			if redactText(text, depth+1, prose) != text {
 				return true
 			}
 		}
