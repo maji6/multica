@@ -4,7 +4,7 @@ import type { TestApiClient } from "./fixtures";
 
 test.describe("Comments", () => {
   let api: TestApiClient;
-  let issueId: string;
+  let identifier: string;
   let issueTitle: string;
   let workspaceSlug: string;
 
@@ -12,7 +12,7 @@ test.describe("Comments", () => {
     api = await createTestApi();
     issueTitle = "E2E Comment Test " + Date.now();
     const issue = await api.createIssue(issueTitle);
-    issueId = issue.id;
+    identifier = issue.identifier;
     workspaceSlug = await loginAsDefault(page);
   });
 
@@ -23,7 +23,7 @@ test.describe("Comments", () => {
   });
 
   test("can add a comment on an issue", async ({ page }) => {
-    await page.goto(`/${workspaceSlug}/issues/${issueId}`, { waitUntil: "domcontentloaded" });
+    await page.goto(`/${workspaceSlug}/issues/${identifier}`, { waitUntil: "domcontentloaded" });
     await waitForPageText(page, issueTitle);
 
     // Wait for issue detail to load
@@ -37,14 +37,14 @@ test.describe("Comments", () => {
 
     // Type a comment
     const commentText = "E2E comment " + Date.now();
-    const editor = page
-      .locator('.ProseMirror[data-placeholder="Leave a comment..."], .ProseMirror:has([data-placeholder="Leave a comment..."])')
-      .first();
-    await expect(editor).toBeVisible();
-    await editor.click({ force: true });
+    const editor = page.locator('[data-mc="comment-composer"] .ProseMirror[contenteditable="true"]');
     await editor.fill(commentText);
 
-    await page.keyboard.press("ControlOrMeta+Enter");
+    const sent = page.waitForResponse((res) =>
+      res.request().method() === "POST" && res.url().endsWith("/comments"),
+    );
+    await editor.press("ControlOrMeta+Enter");
+    expect((await sent).ok()).toBe(true);
 
     // Comment should appear in the activity section
     await expect(page.locator(`text=${commentText}`)).toBeVisible({
@@ -53,7 +53,7 @@ test.describe("Comments", () => {
   });
 
   test("comment submit button is disabled when empty", async ({ page }) => {
-    await page.goto(`/${workspaceSlug}/issues/${issueId}`, { waitUntil: "domcontentloaded" });
+    await page.goto(`/${workspaceSlug}/issues/${identifier}`, { waitUntil: "domcontentloaded" });
     await waitForPageText(page, issueTitle);
 
     await expect(page.locator("text=Properties")).toBeVisible();
@@ -63,8 +63,8 @@ test.describe("Comments", () => {
     // hold in shell form too, no activation needed.
     const shell = page.getByTestId("comment-composer-shell");
     await expect(shell).toBeVisible();
-    const composer = shell.locator("xpath=ancestor::div[contains(@class, 'rounded-lg')][1]");
-    const submitBtn = composer.locator("button:has(svg.icon-arrow-up)").last();
+    const composer = page.locator('[data-mc="comment-composer"]').filter({ has: shell });
+    const submitBtn = composer.getByRole("button", { name: "Send", exact: true });
     await expect(submitBtn).toBeDisabled();
   });
 });

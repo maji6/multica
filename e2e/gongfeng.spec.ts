@@ -168,7 +168,8 @@ test("Gongfeng repository selection, historical MR, CI and merge automation", as
     await expect(stopPicker.getByRole("alert")).toBeVisible();
     await stopPicker.getByRole("button", { name: "Stop syncing: acme/team/widget" }).click();
     await expect(stopPicker.getByRole("button", { name: "Stop syncing: acme/team/widget" })).toHaveCount(0);
-    await expect(page.getByText(/Repository stopped, but its Gongfeng webhook could not be removed/)).toBeVisible();
+    const warning = page.locator("[data-sonner-toast]").getByText(/Repository stopped, but its Gongfeng webhook could not be removed/);
+    await expect(warning).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath("gongfeng-revoked-stop.png"), fullPage: true });
     state = "merged"; updated = "2026-10-09T08:10:00+0000";
     attrs.action = "merge"; attrs.state = state; attrs.updated_at = updated; payload.user.username = "bob";
