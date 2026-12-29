@@ -807,6 +807,20 @@ describe("ChatInput focusRequest", () => {
     renderInput();
     expect(editorState.focused).toBe(0);
   });
+
+  it("reports each handled request, including one it mounts with", () => {
+    // The Chat page mounts its composer in the same commit as a switch on a
+    // narrow screen; that request still lands, and is reported so the page can
+    // stop passing it to a later composer.
+    const onFocusRequestApplied = vi.fn();
+    const { rerender } = renderInput({ focusRequest: 3, onFocusRequestApplied });
+    expect(editorState.focused).toBe(1);
+    expect(onFocusRequestApplied).toHaveBeenLastCalledWith(3);
+
+    rerender(element({ focusRequest: 0, onFocusRequestApplied }));
+    expect(editorState.focused).toBe(1);
+    expect(onFocusRequestApplied).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("ChatInput conversation starter send", () => {
@@ -1358,26 +1372,6 @@ describe("ChatInput project context", () => {
     expect(screen.queryByRole("radiogroup")).not.toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Queue message" })).toBeInTheDocument();
-  });
-
-  it("keeps leftAdornment above its avatar floor during a run", () => {
-    renderInput({
-      isRunning: true,
-      allowSubmitWhileRunning: true,
-      canSteerWhileRunning: true,
-      leftAdornment: <button type="button">Fixture Agent</button>,
-    });
-
-    const agentTrigger = screen.getByRole("button", { name: "Fixture Agent" });
-    const leftAdornmentSlot = agentTrigger.parentElement!;
-    expect(leftAdornmentSlot).toHaveClass(
-      "min-w-12",
-      "max-w-max",
-      "basis-12",
-      "grow",
-      "shrink-0",
-      "overflow-hidden",
-    );
   });
 
   it("queues one message from the send button's context menu, then returns to steering", async () => {

@@ -6607,6 +6607,157 @@ func (q *Queries) ListActiveTasksByIssueFamily(ctx context.Context, arg ListActi
 	return items, nil
 }
 
+const listAgentAccessRows = `-- name: ListAgentAccessRows :many
+SELECT id, owner_id, permission_mode, kind, archived_at FROM agent
+WHERE workspace_id = $1 AND kind = 'user'
+ORDER BY created_at ASC
+`
+
+type ListAgentAccessRowsRow struct {
+	ID             pgtype.UUID        `json:"id"`
+	OwnerID        pgtype.UUID        `json:"owner_id"`
+	PermissionMode string             `json:"permission_mode"`
+	Kind           string             `json:"kind"`
+	ArchivedAt     pgtype.Timestamptz `json:"archived_at"`
+}
+
+// Visibility-only projection for ListAllAgents callers. `instructions`,
+// `mcp_config` and `custom_env` live in TOAST and are discarded by every
+// visibility check; selecting only the fields the predicate reads avoids
+// de-TOASTing every agent row on chat / wakeup / aggregation request paths.
+func (q *Queries) ListAgentAccessRows(ctx context.Context, workspaceID pgtype.UUID) ([]ListAgentAccessRowsRow, error) {
+	rows, err := q.db.Query(ctx, listAgentAccessRows, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentAccessRowsRow{}
+	for rows.Next() {
+		var i ListAgentAccessRowsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.OwnerID,
+			&i.PermissionMode,
+			&i.Kind,
+			&i.ArchivedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAgentAccessRowsAnyKind = `-- name: ListAgentAccessRowsAnyKind :many
+SELECT id, owner_id, permission_mode, kind, archived_at FROM agent
+WHERE workspace_id = $1
+ORDER BY created_at ASC
+`
+
+type ListAgentAccessRowsAnyKindRow struct {
+	ID             pgtype.UUID        `json:"id"`
+	OwnerID        pgtype.UUID        `json:"owner_id"`
+	PermissionMode string             `json:"permission_mode"`
+	Kind           string             `json:"kind"`
+	ArchivedAt     pgtype.Timestamptz `json:"archived_at"`
+}
+
+// Visibility-only projection including system execution carriers, matching
+// ListAllAgentsAnyKind for restrictedAgentIDs.
+func (q *Queries) ListAgentAccessRowsAnyKind(ctx context.Context, workspaceID pgtype.UUID) ([]ListAgentAccessRowsAnyKindRow, error) {
+	rows, err := q.db.Query(ctx, listAgentAccessRowsAnyKind, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentAccessRowsAnyKindRow{}
+	for rows.Next() {
+		var i ListAgentAccessRowsAnyKindRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.OwnerID,
+			&i.PermissionMode,
+			&i.Kind,
+			&i.ArchivedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAgentTaskCheckStates = `-- name: ListAgentTaskCheckStates :many
+SELECT atq.id, atq.status, a.workspace_id, atq.runtime_id,
+       rt.workspace_id AS runtime_workspace_id,
+       rt.daemon_id AS runtime_daemon_id,
+       rt.owner_id AS runtime_owner_id,
+       (atq.status = 'running' AND (
+           EXISTS (
+               SELECT 1 FROM task_supplement s
+               WHERE s.task_id = atq.id AND s.status = 'pending'
+           )
+           OR EXISTS (
+               SELECT 1 FROM chat_task_supplement cs
+               WHERE cs.task_id = atq.id AND cs.status = 'pending'
+           )
+       ))::bool AS supplement_pending
+FROM agent_task_queue atq
+JOIN agent a ON a.id = atq.agent_id
+LEFT JOIN agent_runtime rt ON rt.id = atq.runtime_id
+WHERE atq.id = ANY($1::uuid[])
+`
+
+type ListAgentTaskCheckStatesRow struct {
+	ID                 pgtype.UUID `json:"id"`
+	Status             string      `json:"status"`
+	WorkspaceID        pgtype.UUID `json:"workspace_id"`
+	RuntimeID          pgtype.UUID `json:"runtime_id"`
+	RuntimeWorkspaceID pgtype.UUID `json:"runtime_workspace_id"`
+	RuntimeDaemonID    pgtype.Text `json:"runtime_daemon_id"`
+	RuntimeOwnerID     pgtype.UUID `json:"runtime_owner_id"`
+	SupplementPending  bool        `json:"supplement_pending"`
+}
+
+// Batch form of GetAgentTaskStatus for the tasks.check RPC (MUL-12343), with
+// the same authorization columns. supplement_pending only decides whether the
+// daemon asks the claim route, so it skips that route's finer filters: a row
+// the route then refuses costs one empty claim.
+func (q *Queries) ListAgentTaskCheckStates(ctx context.Context, taskIds []pgtype.UUID) ([]ListAgentTaskCheckStatesRow, error) {
+	rows, err := q.db.Query(ctx, listAgentTaskCheckStates, taskIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentTaskCheckStatesRow{}
+	for rows.Next() {
+		var i ListAgentTaskCheckStatesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Status,
+			&i.WorkspaceID,
+			&i.RuntimeID,
+			&i.RuntimeWorkspaceID,
+			&i.RuntimeDaemonID,
+			&i.RuntimeOwnerID,
+			&i.SupplementPending,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAgentTasks = `-- name: ListAgentTasks :many
 SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at,
        completed_at, NULL::jsonb AS result, error, created_at, context,
@@ -7207,6 +7358,53 @@ func (q *Queries) ListClaimCandidateAgents(ctx context.Context, runtimeIds []pgt
 	for rows.Next() {
 		var i ListClaimCandidateAgentsRow
 		if err := rows.Scan(&i.AgentID, &i.RuntimeID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listIssueHandoffTasks = `-- name: ListIssueHandoffTasks :many
+SELECT id, agent_id, status, trigger_comment_id, coalesced_comment_ids, delivered_comment_ids
+FROM agent_task_queue
+WHERE issue_id = $1
+ORDER BY created_at DESC
+`
+
+type ListIssueHandoffTasksRow struct {
+	ID                  pgtype.UUID   `json:"id"`
+	AgentID             pgtype.UUID   `json:"agent_id"`
+	Status              string        `json:"status"`
+	TriggerCommentID    pgtype.UUID   `json:"trigger_comment_id"`
+	CoalescedCommentIds []pgtype.UUID `json:"coalesced_comment_ids"`
+	DeliveredCommentIds []pgtype.UUID `json:"delivered_comment_ids"`
+}
+
+// The issue timeline only classifies handoff_foldable from a task's identity,
+// status and planned/delivered comment links. The full task row also carries
+// result/context/issue_snapshot JSONB, which the timeline never reads; keep this
+// projection narrow so opening a long issue does not load its whole run history.
+func (q *Queries) ListIssueHandoffTasks(ctx context.Context, issueID pgtype.UUID) ([]ListIssueHandoffTasksRow, error) {
+	rows, err := q.db.Query(ctx, listIssueHandoffTasks, issueID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListIssueHandoffTasksRow{}
+	for rows.Next() {
+		var i ListIssueHandoffTasksRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.AgentID,
+			&i.Status,
+			&i.TriggerCommentID,
+			&i.CoalescedCommentIds,
+			&i.DeliveredCommentIds,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

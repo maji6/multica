@@ -40,9 +40,9 @@ import type {
   UpdateDocRequest,
   CreateDocFolderRequest,
 } from "../types/doc";
-import type { ZodType } from "zod";
+import { z, type ZodType } from "zod";
 import { AgentRuntimeSchema, EMPTY_RUNTIME } from "../runtimes/schema";
-import type { IssueWakeup, IssueWakeupInput, IssueWakeupSummaryRow, IssueWaitingSummaryRow, PausedWakeup, SystemWakeup, WakeupRun, WorkspaceSystemWakeup } from "../types/issue-wakeup";
+import type { IssueWakeup, IssueWakeupInput, IssueWakeupSummaryRow, IssueWaitingSummaryRow, PausedWakeup, SystemWakeup, SystemWakeupInput, WakeupRun, WorkspaceSystemWakeup } from "../types/issue-wakeup";
 import type { WorkspaceWakeupPage, WorkspaceWakeupFilters } from "../types/issue-wakeup";
 import { WorkspaceWakeupPageSchema, IssueWakeupSchema, IssueWakeupSummaryRowSchema, IssueWaitingSummaryRowSchema, PausedWakeupSchema, SystemWakeupSchema, WakeupRunSchema, WorkspaceSystemWakeupSchema } from "./schemas";
 import { archivedInboxQuery, type ArchivedInboxFilters } from "../inbox/filters";
@@ -737,6 +737,7 @@ import {
   McpOAuthGrantListSchema,
   GithubStarCheckResponseSchema,
   GithubStarActionResponseSchema,
+  RecentDesktopClientsResponseSchema,
   type IssueView,
   type IssueViewPreference,
   type CreateIssueViewRequest,
@@ -799,6 +800,16 @@ export interface ClientRuntimeSnapshot {
 export interface ClientUsageRequest {
   install_id: string;
   runtime?: ClientRuntimeSnapshot;
+}
+
+export interface RecentDesktopClient {
+  os: string;
+  version: string;
+  last_active_at: string;
+}
+
+export interface RecentDesktopClientsResponse {
+  clients: RecentDesktopClient[];
 }
 
 export interface LoginResponse {
@@ -1576,7 +1587,7 @@ export class ApiClient {
       requestId: rid,
       method,
       path,
-      body: typeof init?.body === "string" ? init.body : null,
+      body: path !== "/api/me/browser-push" && typeof init?.body === "string" ? init.body : null,
     });
 
     const { readOnly: _readOnly, failUnanswered, ...requestInit } = init ?? {};
@@ -2510,7 +2521,7 @@ export class ApiClient {
     await this.fetch(`/api/issues/${encodeURIComponent(issueId)}/wakeups/${encodeURIComponent(wakeupId)}`, { method: "DELETE" });
   }
 
-  async updateIssueSystemWakeup(issueId: string, rule: SystemWakeup["rule"], input: { enabled?: boolean; instruction?: string }): Promise<void> {
+  async updateIssueSystemWakeup(issueId: string, rule: SystemWakeup["rule"], input: SystemWakeupInput): Promise<void> {
     await this.fetch(`/api/issues/${encodeURIComponent(issueId)}/system-wakeups/${encodeURIComponent(rule)}`, { method: "PUT", body: JSON.stringify(input) });
   }
 
@@ -2521,7 +2532,7 @@ export class ApiClient {
     return parsed;
   }
 
-  async updateWorkspaceSystemWakeup(rule: WorkspaceSystemWakeup["rule"], input: { enabled?: boolean; instruction?: string }): Promise<void> {
+  async updateWorkspaceSystemWakeup(rule: WorkspaceSystemWakeup["rule"], input: SystemWakeupInput): Promise<void> {
     await this.fetch(`/api/system-wakeups/${encodeURIComponent(rule)}`, { method: "PUT", body: JSON.stringify(input) });
   }
 
@@ -2692,6 +2703,16 @@ export class ApiClient {
       method: "POST",
       body: JSON.stringify(data),
     });
+  }
+
+  async listRecentDesktopClients(): Promise<RecentDesktopClientsResponse> {
+    const raw = await this.fetch<unknown>("/api/me/desktop-clients");
+    return parseWithFallback<RecentDesktopClientsResponse>(
+      raw,
+      RecentDesktopClientsResponseSchema,
+      { clients: [] },
+      { endpoint: "GET /api/me/desktop-clients" },
+    );
   }
 
   async updateIssue(id: string, data: UpdateIssueRequest): Promise<Issue> {
@@ -3723,10 +3744,11 @@ export class ApiClient {
 
   // Starts the Business trial of a workspace that predates automatic trials.
   // Cloud answers with the summary, trial included; a workspace that cannot
-  // start one (already had one, has paid) throws ApiError 409
-  // `trial_unavailable`. `triggerSource` names the surface the trial was
-  // started from, for the server's trial_started event. It travels as a query
-  // parameter: a custom header would need a CORS preflight allowance.
+  // start one (already had one, has paid), or a caller who has used their own
+  // trial, throws ApiError 409 `trial_unavailable`. `triggerSource` names the
+  // surface the trial was started from, for the server's trial_started event.
+  // It travels as a query parameter: a custom header would need a CORS
+  // preflight allowance.
   async startWorkspaceTrial(triggerSource?: string): Promise<WorkspaceSubscriptionSummary | null> {
     const query = triggerSource ? `?${new URLSearchParams({ trigger_source: triggerSource })}` : "";
     const res = await this.fetchRaw(`/api/cloud-subscriptions/trial${query}`, { method: "POST" });
@@ -4634,6 +4656,24 @@ export class ApiClient {
 
   async archiveCompletedInbox(): Promise<{ count: number }> {
     return this.fetch("/api/inbox/archive-completed", { method: "POST" });
+  }
+
+  async browserPush(request: {
+    action: "check" | "subscribe" | "unsubscribe" | "focus" | "blur";
+    user_id: string;
+    subscription?: PushSubscriptionJSON;
+    application_key?: string;
+    tab?: string;
+    classic?: boolean;
+  }) {
+    const raw = await this.fetch<unknown>("/api/me/browser-push", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+    return parseWithFallback(
+      raw, z.object({ public_key: z.string(), active: z.boolean() }),
+      { public_key: "", active: false }, { endpoint: "POST /api/me/browser-push" },
+    );
   }
 
   // Notification preferences
@@ -6235,8 +6275,11 @@ export class ApiClient {
 
   // Workspace workflows (MUL-7420). Any workspace member may read and create
   // workflows; only the workflow owner and workspace admins may edit or delete.
-  async listIssueWorkflows(): Promise<ListIssueWorkflowsResponse> {
-    const raw = await this.fetch<unknown>(`/api/issue-workflows`);
+  async listIssueWorkflows(options: { workspaceId: string; signal?: AbortSignal }): Promise<ListIssueWorkflowsResponse> {
+    const raw = await this.fetch<unknown>(`/api/issue-workflows`, {
+      headers: workspaceHeader({ workspaceId: options.workspaceId }),
+      signal: options.signal,
+    });
     return parseWithFallback(raw, ListIssueWorkflowsResponseSchema, EMPTY_LIST_ISSUE_WORKFLOWS_RESPONSE, {
       endpoint: "GET /api/issue-workflows",
     });
