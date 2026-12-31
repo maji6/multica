@@ -161,6 +161,7 @@ export type {
   PasskeyRegistration,
   PasskeySignInAnswer,
 } from "./two-factor";
+export type { HeldRun, RunVerification, RunVerificationMachine } from "./run-verification";
 export type {
   PluginInstallation,
   PluginConfigField,
@@ -316,9 +317,12 @@ export type {
   IssueEnvironmentsResponse,
   StartIssueEnvironmentRequest,
 } from "./environment";
+export { VCS_PROVIDERS } from "./vcs";
 export type {
   VCSProvider,
   VCSConnection,
+  VCSRepository,
+  ListVCSRepositoriesResponse,
   ListVCSConnectionsResponse,
   ConnectVCSRequest,
   ConnectVCSResponse,
@@ -398,6 +402,12 @@ export type {
   RegisterTelegramRequest,
   RedeemTelegramBindingTokenResponse,
 } from "./telegram";
+export type {
+  ChannelBindingPlatform,
+  ChannelBindingPreview,
+  MyChannelBinding,
+  ListMyChannelBindingsResponse,
+} from "./channel-binding";
 export type {
   Autopilot,
   AutopilotSchedule,

@@ -27,6 +27,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/daemonws"
 	"github.com/multica-ai/multica/server/internal/dbreader"
 	"github.com/multica-ai/multica/server/internal/events"
+	"github.com/multica-ai/multica/server/internal/featureflags"
 	"github.com/multica-ai/multica/server/internal/integrations/lark"
 	"github.com/multica-ai/multica/server/internal/integrations/slack"
 	"github.com/multica-ai/multica/server/internal/issuestatus"
@@ -1426,6 +1427,20 @@ func (h *Handler) mergeLegacyRuntime(ctx context.Context, newRuntimeID, oldRunti
 		LegacyDaemonID: strToText(legacyID),
 	}); err != nil {
 		return fmt.Errorf("record legacy daemon_id: %w", err)
+	}
+	// The machine keeps its two-step verification under the new daemon id.
+	oldMachine, err := qtx.GetMachineForRuntime(ctx, oldRuntimeID)
+	if err != nil {
+		return fmt.Errorf("load legacy machine: %w", err)
+	}
+	newMachine, err := qtx.GetMachineForRuntime(ctx, newRuntimeID)
+	if err != nil {
+		return fmt.Errorf("load merged machine: %w", err)
+	}
+	if err := qtx.CopyMachinePolicy(ctx, db.CopyMachinePolicyParams{
+		OwnerID: callerOwnerID, OldTargetID: oldMachine.TargetID, NewTargetID: newMachine.TargetID,
+	}); err != nil {
+		return fmt.Errorf("copy machine policy: %w", err)
 	}
 	if err := service.DeleteAgentRuntime(ctx, qtx, oldRuntimeID); err != nil {
 		return fmt.Errorf("delete old runtime: %w", err)
@@ -3017,6 +3032,7 @@ func (h *Handler) finalizeClaimDelivery(
 	daemonTokens ...db.CreateDaemonTokenParams,
 ) (receipt []pgtype.UUID, deliveryFailure *claimBuildFailure, err error) {
 	var agentOwnerID pgtype.UUID
+	var releaseMarker string
 	authorize := func(qtx *db.Queries, tokenParams *db.CreateTaskTokenParams) error {
 		// Any concurrent UpsertAgentRuntime/visibility flip that would change
 		// owner_id or visibility blocks until this transaction commits, so the
@@ -3064,6 +3080,10 @@ func (h *Handler) finalizeClaimDelivery(
 		if err := requireRunProjectAccess(ctx, qtx, task, agent, response); err != nil {
 			return err
 		}
+		var verr error
+		if releaseMarker, verr = h.TaskService.RunVerificationError(ctx, qtx, *task); verr != nil {
+			return verr
+		}
 		if response != nil {
 			response.RuntimeOwnerID = uuidToString(locked.OwnerID)
 			response.RuntimeMode = locked.RuntimeMode
@@ -3104,6 +3124,15 @@ func (h *Handler) finalizeClaimDelivery(
 		return nil, h.cancelClaimedTaskBeforeLaunch(ctx, task, "", authzErr.Reason, authzErr.Detail), nil
 	case "error_project_access_revoked":
 		return nil, h.cancelClaimedTaskBeforeLaunch(ctx, task, taskfailure.ReasonProjectAccessRevoked, authzErr.Reason, authzErr.Detail), nil
+	case service.ClaimDeliveryVerificationRequired:
+		return nil, h.holdClaimedTaskForVerification(ctx, task, releaseMarker), nil
+	case service.ClaimDeliveryVerificationUnattributed:
+		return nil, h.failClaimedTaskBeforeLaunch(
+			ctx, task,
+			"This machine asks for two-step verification before a run starts, and no person is behind this run who could verify.",
+			taskfailure.ReasonVerificationUnattributed,
+			authzErr.Reason, http.StatusForbidden, authzErr.Detail,
+		), nil
 	case "error_agent_runtime_changed":
 		failure := h.failClaimedTaskBeforeLaunch(
 			ctx, task,
@@ -3437,6 +3466,25 @@ func (h *Handler) cancelClaimedTaskBeforeLaunch(ctx context.Context, task *db.Ag
 		}
 	}
 	return &claimBuildFailure{outcome: outcome, status: http.StatusForbidden, message: claimMessage, settled: true}
+}
+
+// holdClaimedTaskForVerification parks a claimed run until the person it acts
+// for verifies. When a release arrived meanwhile, or the hold cannot be
+// written, the claim is requeued and the next one runs the gate again.
+func (h *Handler) holdClaimedTaskForVerification(ctx context.Context, task *db.AgentTaskQueue, releaseMarker string) *claimBuildFailure {
+	outcome := service.ClaimDeliveryVerificationRequired
+	held, err := h.TaskService.HoldClaimedRun(ctx, *task, releaseMarker)
+	if held {
+		return &claimBuildFailure{outcome: outcome, status: http.StatusForbidden, message: "the run waits for two-step verification", settled: true}
+	}
+	if err != nil {
+		slog.Error("task claim: hold for verification failed; requeueing claim", "task_id", uuidToString(task.ID), "error", err)
+	}
+	if _, requeueErr := h.TaskService.RequeueTaskAfterClaimFailure(ctx, *task); requeueErr != nil {
+		slog.Warn("task claim: requeue after failed hold failed; stale reclaim will recover it",
+			"task_id", uuidToString(task.ID), "error", requeueErr)
+	}
+	return &claimBuildFailure{outcome: outcome + "_requeued", status: http.StatusInternalServerError, message: "failed to hold a run that waits for verification"}
 }
 
 func chatSessionResumeFallbackNeeded(priorSessionID, priorWorkDir string) bool {
@@ -3816,6 +3864,9 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 	var runtimeConfig json.RawMessage
 	if rc := bytes.TrimSpace(agent.RuntimeConfig); len(rc) > 0 && !bytes.Equal(rc, []byte("{}")) && !bytes.Equal(rc, []byte("null")) {
 		runtimeConfig = json.RawMessage(agent.RuntimeConfig)
+	}
+	if runtimeConfig != nil && !featureflags.MinimalRuntimeBriefEnabled(r.Context(), h.FeatureFlags) {
+		runtimeConfig = withoutRuntimeBrief(runtimeConfig)
 	}
 	agentInstructions := agent.Instructions
 	if isQuickCreateClaim {

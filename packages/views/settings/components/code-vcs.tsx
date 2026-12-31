@@ -46,18 +46,10 @@ import {
 import { useWorkspaceId } from "@multica/core/hooks";
 import { vcsConnectionsOptions } from "@multica/core/vcs";
 import { api } from "@multica/core/api";
-import type { VCSConnection, VCSProvider } from "@multica/core/types";
+import { VCS_PROVIDERS as PROVIDERS, type VCSConnection, type VCSProvider } from "@multica/core/types";
 import { useT } from "../../i18n";
 import { SettingsRow } from "./settings-layout";
-import { HostMark, HostStatus } from "./code-host";
-
-const PROVIDERS: VCSProvider[] = ["forgejo", "gitea", "gitlab", "gongfeng"];
-const PROVIDER_LABELS: Record<VCSProvider, string> = {
-  forgejo: "Forgejo",
-  gitea: "Gitea",
-  gitlab: "GitLab",
-  gongfeng: "Tencent Gongfeng",
-};
+import { HostMark, HostStatus, VCS_PROVIDER_LABELS } from "./code-host";
 
 /**
  * Token-based Git provider connections, rendered as rows of the
@@ -67,7 +59,7 @@ const PROVIDER_LABELS: Record<VCSProvider, string> = {
  */
 export function VCSConnectionRows() {
   const { t } = useT("settings");
-  const providerLabels = { ...PROVIDER_LABELS, gongfeng: t(($) => $.vcs.gongfeng_label) };
+  const providerLabels = { ...VCS_PROVIDER_LABELS, gongfeng: t(($) => $.vcs.gongfeng_label) };
   const providerOptions = PROVIDERS.map((p) => ({ value: p, label: providerLabels[p] }));
   const wsId = useWorkspaceId();
   const qc = useQueryClient();

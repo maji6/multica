@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { VCS_PROVIDERS } from "../types/vcs";
 import { normalizeIssueStatusCategory } from "../issues/config/status";
 import type {
   BatchAgentEnvResult,
@@ -80,6 +81,8 @@ import type {
   TelegramInstallation,
   ListTelegramInstallationsResponse,
   RedeemTelegramBindingTokenResponse,
+  ChannelBindingPreview,
+  ListMyChannelBindingsResponse,
   GitHubConnectResponse,
   IssuePullRequestsResponse,
   IssueEnvironmentsResponse,
@@ -104,8 +107,9 @@ import type {
   IssueTableRowsResponse,
   ListIssuesResponse,
   ListGitHubInstallationsResponse,
-  ListVCSConnectionsResponse,
   ListGitHubRepositoriesResponse,
+  ListVCSConnectionsResponse,
+  ListVCSRepositoriesResponse,
   ListLabelsResponse,
   ListWebhookDeliveriesResponse,
   IssueStatusEntry,
@@ -136,6 +140,7 @@ import type {
   AccountDeletionBlocker,
   AccountDeletionPreflight,
   TwoFactorChallenge,
+  RunVerification,
   TwoFactorStatus,
 } from "../types";
 import type { CreateFeedbackResponse } from "../feedback/types";
@@ -410,10 +415,13 @@ export const VCSConnectionSchema = z.object({
   webhook_url: z.string().default(""),
   webhook_path: z.string().default(""),
   created_at: z.string().default(""),
+  repository_browse_configured: z.boolean().catch(false),
 }).loose();
 
 export const ListVCSConnectionsResponseSchema = z.object({
-  connections: z.array(VCSConnectionSchema).default([]),
+  connections: z.array(VCSConnectionSchema).default([]).transform((rows) =>
+    rows.filter((row) => VCS_PROVIDERS.some((provider) => provider === row.provider)),
+  ),
   available: z.boolean().default(true),
   configured: z.boolean().default(false),
   can_manage: z.boolean().default(false),
@@ -485,6 +493,23 @@ export const EMPTY_LIST_GITHUB_REPOSITORIES_RESPONSE: ListGitHubRepositoriesResp
   repositories: [],
   total_count: 0,
   next_page: null,
+};
+
+export const ListVCSRepositoriesResponseSchema = z.object({
+  repositories: lenientArray(z.object({
+    id: z.number().int().positive(),
+    full_name: z.string(),
+    clone_url: z.string(),
+    description: z.string().nullable().default(null),
+    private: z.boolean(),
+    archived: z.boolean(),
+  }).loose()),
+  next_page: z.number().int().positive().nullable().catch(null),
+  url_mismatch_count: z.number().int().nonnegative().catch(0),
+}).loose();
+
+export const EMPTY_LIST_VCS_REPOSITORIES_RESPONSE: ListVCSRepositoriesResponse = {
+  repositories: [], next_page: null, url_mismatch_count: 0,
 };
 
 export const GitHubPullRequestSchema = z.object({
@@ -2918,6 +2943,7 @@ export const AgentTaskSchema = z.object({
   issue_identifier: z.string().optional().catch(undefined),
   issue_title: z.string().optional().catch(undefined),
   status: z.string().default("cancelled"),
+  needs_verification_from: z.string().optional().catch(undefined),
   priority: z.number().default(0),
   dispatched_at: z.string().nullable().default(null),
   started_at: z.string().nullable().default(null),
@@ -3240,6 +3266,7 @@ export const ChatPendingTaskSchema: z.ZodType<ChatPendingTask> = z.object({
   task_id: z.string().optional(),
   status: z.string().optional(),
   created_at: z.string().optional(),
+  needs_verification_from: z.string().optional().catch(undefined),
   supports_queue: z.boolean().optional(),
   can_supplement: z.boolean().optional().catch(undefined),
   queued_tasks: ChatQueuedTasksSchema.optional(),
@@ -4107,6 +4134,54 @@ export const TwoFactorLoginResponseSchema = z
     user: UserSchema,
   })
   .loose();
+
+// Two-step verification for runs on a machine (MUL-12583).
+
+export const RUN_VERIFICATION_UNAVAILABLE: RunVerification = {
+  available: false,
+  machines: [],
+  held_runs: [],
+};
+
+export const RunVerificationSchema = z
+  .object({
+    available: z.boolean().catch(false),
+    machines: lenientArray(
+      z
+        .object({
+          runtime_id: z.string().min(1),
+          window_seconds: z.number().positive(),
+          verified_until: z.string().nullable().catch(null),
+        })
+        .loose(),
+    ),
+    held_runs: lenientArray(
+      z
+        .object({
+          task_id: z.string().min(1),
+          agent_id: z.string().catch(""),
+          runtime_id: z.string().catch(""),
+          issue_id: z.string().nullable().catch(null),
+          issue_identifier: z.string().catch(""),
+          issue_title: z.string().catch(""),
+          chat_session_id: z.string().nullable().catch(null),
+          doc_id: z.string().nullable().catch(null),
+          autopilot: z.boolean().catch(false),
+          summary: z.string().catch(""),
+          created_at: z.string().catch(""),
+          expires_at: z.string().catch(""),
+        })
+        .loose(),
+    ),
+  })
+  .loose();
+
+const SecondFactorRequiredBodySchema = z.object({ code: z.literal("second_factor_required") }).loose();
+
+/** Whether a refusal says the same request goes through with a second step. */
+export function isSecondFactorRequiredBody(body: unknown): boolean {
+  return SecondFactorRequiredBodySchema.safeParse(body).success;
+}
 
 const TWO_FACTOR_DEFAULT_METHODS = ["totp", "recovery_code"];
 
@@ -5764,6 +5839,39 @@ export const EMPTY_REDEEM_TELEGRAM_BINDING_TOKEN_RESPONSE: RedeemTelegramBinding
   workspace_id: "",
   installation_id: "",
   telegram_user_id: "",
+};
+
+export const ChannelBindingPreviewSchema = z.object({
+  channel_user_id: z.string().default(""),
+  channel_user_name: z.string().default(""),
+  workspace_name: z.string().default(""),
+  agent_name: z.string().default(""),
+}).loose();
+
+export const EMPTY_CHANNEL_BINDING_PREVIEW: ChannelBindingPreview = {
+  channel_user_id: "",
+  channel_user_name: "",
+  workspace_name: "",
+  agent_name: "",
+};
+
+const MyChannelBindingSchema = z.object({
+  id: z.string(),
+  workspace_id: z.string().default(""),
+  workspace_name: z.string().default(""),
+  channel_type: z.string().default(""),
+  channel_user_id: z.string().default(""),
+  channel_user_name: z.string().default(""),
+  agent_name: z.string().default(""),
+  bound_at: z.string().default(""),
+}).loose();
+
+export const ListMyChannelBindingsResponseSchema = z.object({
+  bindings: z.array(MyChannelBindingSchema),
+}).loose();
+
+export const EMPTY_LIST_MY_CHANNEL_BINDINGS_RESPONSE: ListMyChannelBindingsResponse = {
+  bindings: [],
 };
 
 // Skills. Introduced for `POST /api/skills/:id/refresh` (update a skill from

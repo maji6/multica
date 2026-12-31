@@ -19,12 +19,12 @@ const client = new ApiClient("https://api.example.test");
 afterEach(() => { vi.unstubAllGlobals(); setSchemaLogger(noopLogger); });
 
 describe("VCS API response compatibility", () => {
-  it("accepts Gongfeng and future providers with defaults for older servers", async () => {
+  it("keeps legacy Gongfeng connections while skipping unsupported providers", async () => {
     respond({ connections: [connection, { ...connection, id: "vcs-2", provider: "future-provider" }], configured: true });
     const result = await client.listVCSConnections("ws-1");
-    expect(result.connections.map((c) => c.provider)).toEqual(["gongfeng", "future-provider"]);
+    expect(result.connections.map((c) => c.provider)).toEqual(["gongfeng"]);
     expect(result).toMatchObject({ available: true, configured: true, can_manage: false });
-    expect(result.connections[0]).toMatchObject({ webhook_url: "", webhook_path: "", created_at: "" });
+    expect(result.connections[0]).toMatchObject({ webhook_url: "", webhook_path: "", created_at: "", repository_browse_configured: false });
   });
 
   it("fails closed on malformed lists", async () => {

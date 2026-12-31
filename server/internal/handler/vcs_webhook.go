@@ -447,7 +447,7 @@ func (h *Handler) mirrorVCSPullRequestCurrent(ctx context.Context, conn db.VcsCo
 	if err == nil {
 		var touched map[pgtype.UUID]struct{}
 		idents := prClaimedIdentifiers(ev.Title, ev.Body, ev.Branch)
-		linkedIssueIDs, touched = h.reconcileAutoLinks(ctx, ws, pr.ID, ev.State, prAutoLinkInput{
+		linkedIssueIDs, touched = reconcileAutoLinks(ctx, h.Queries, ws, pr.ID, ev.State, prAutoLinkInput{
 			idents:    idents,
 			permits:   func(string) bool { return true },
 			ambiguous: func(string) bool { return false },

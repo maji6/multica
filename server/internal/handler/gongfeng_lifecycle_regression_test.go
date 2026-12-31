@@ -99,7 +99,7 @@ func TestGongfengRepositoryListKeepsSelectionsWhenBrowseFails(t *testing.T) {
 		NextPage     *int                         `json:"next_page"`
 		BrowseError  string                       `json:"browse_error"`
 	}
-	testutil.Call(t, testHandler.ListGongfengRepositories, req).Want(http.StatusOK).JSON(&response)
+	testutil.Call(t, testHandler.ListVCSConnectionRepositories, req).Want(http.StatusOK).JSON(&response)
 	if len(response.Repositories) != 0 || len(response.Selected) != 1 || response.NextPage != nil || response.BrowseError == "" {
 		t.Fatalf("degraded repository list lost local state: %+v", response)
 	}
