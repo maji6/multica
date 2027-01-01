@@ -1272,10 +1272,14 @@ func TestRouter_HeldRunTellsTheSenderWhereToVerify(t *testing.T) {
 		t.Fatalf("Handle: %v", err)
 	}
 	timers.fireArmed()
-	if !waitFor(time.Second, func() bool { return len(h.replier.calls()) > 0 }) {
-		t.Fatal("the sender was not told")
+	// The async ingest ACK can arrive on either side of the verification notice.
+	h.router.replyWg.Wait()
+	var replies []Result
+	for _, reply := range h.replier.calls() {
+		if reply.Outcome != OutcomeIngested {
+			replies = append(replies, reply)
+		}
 	}
-	replies := h.replier.calls()
 	if len(replies) != 1 || replies[0].Outcome != OutcomeNeedsVerification {
 		t.Fatalf("replies = %+v, want one needs_verification", replies)
 	}

@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { createServer } from "node:http";
 import { networkInterfaces } from "node:os";
 import { readFile } from "node:fs/promises";
-import { createTestApi } from "./helpers";
+import { createTestApi, signIn } from "./helpers";
 
 // Real Multica browser/API/database chain; Gongfeng v3 and webhook deliveries
 // are deterministic local stubs, without an external account or agent CLI.
@@ -63,10 +63,7 @@ test("Gongfeng repository selection, historical MR, CI and merge automation", as
   try {
     const issue = await api.createIssue("Verify Gongfeng repository workflow", { status: "in_progress" });
     identifier = issue.identifier; title = `${identifier} Fix login`;
-    await page.addInitScript((token) => {
-      localStorage.setItem("multica_token", token!);
-      localStorage.setItem("multica:chat:isOpen", "false");
-    }, api.getToken());
+    await signIn(page, api.getToken());
     await page.goto(`/${workspace.slug}/settings?tab=code`, { waitUntil: "domcontentloaded" });
     await page.getByRole("button", { name: "Connect", exact: true }).last().click();
     const form = page.getByRole("dialog");
